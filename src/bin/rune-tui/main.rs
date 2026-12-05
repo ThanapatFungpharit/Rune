@@ -93,7 +93,7 @@
 //! half` for plain half-blocks.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{
@@ -120,6 +120,7 @@ mod input;
 mod keymap;
 mod layout;
 mod links;
+mod location;
 mod notice;
 mod overlays;
 mod plugins;
@@ -141,7 +142,7 @@ use receipts::Receipts;
 use retry::{Job, RetryQueue};
 use rune::models::{Operation, content_type as ct, op_type};
 use rune::ops::message_id_cmp;
-use rune::store::{ChatRow, UserRow};
+use rune::store::{ChatRow, StoredMessage, UserRow};
 use rune::{
     Chat, Client, Config, Contact, MediaUpload, Message, MessageReaction, MidType, OpEvent, OutgoingMessage,
     PictureSize, Profile, QrLoginEvent, QrLoginOptions, ReactionKind, Session, StickerImage, StickerPackage,
@@ -231,7 +232,7 @@ impl ChatEntry {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 struct UiMsg {
     id: String,
     from: String,
@@ -485,6 +486,9 @@ enum AppEvent {
     History(String, Vec<Message>),
     /// Older history: chat, messages (oldest first), nothing older left?
     Older(String, Vec<Message>, bool),
+    /// Messages decrypted on a retry: chat, the ones that opened, and whether
+    /// any still wait for a key (or another batch remains).
+    Decrypted(String, Vec<Message>, bool),
     Incoming(Box<Operation>),
     /// A named stream event (`fullSync`, …).
     Control(String, serde_json::Value),
@@ -493,6 +497,10 @@ enum AppEvent {
     Status(String),
     /// A search in a chat finished (see `find`).
     Found(Box<find::Found>),
+    /// A one-shot device-location lookup, identified so stale results are ignored.
+    CurrentLocation(u64, Result<location::Coordinates, location::LocationError>),
+    /// Reverse-geocode result: request id and the address (if found).
+    Geocoded(u64, Option<String>),
     /// Group members and invitees, per chat.
     Members(HashMap<String, (Vec<String>, Vec<String>)>),
     /// LINE's per-chat notification setting, per mid.
@@ -638,6 +646,10 @@ struct App {
     media: FetchQueue<MediaKey, MediaStart>,
     messages: HashMap<String, Vec<UiMsg>>,
     loading: HashSet<String>,
+    /// Chats with a decryption retry running (see `Job::Decrypt`).
+    decrypting: HashSet<String>,
+    /// Chats whose messages needed a retry while that pass was running.
+    decrypt_again: HashSet<String>,
     open: Option<String>,
     focus: Focus,
     input: TextInput,
@@ -646,7 +658,14 @@ struct App {
     status: String,
     /// The status message as last drawn, and since when (see `expire_status`).
     status_since: Option<(String, Instant)>,
+    next_location_request: u64,
+    /// Monotonic counter for reverse-geocode requests.
+    next_geocode_request: u64,
     quit: bool,
+    accounts_dir: Option<PathBuf>,
+    session_path: Option<PathBuf>,
+    next_session: Option<PathBuf>,
+    add_account: bool,
     /// Selected message (index into the open chat's messages).
     sel: Option<usize>,
     /// Inline pictures, per message id (see `THUMB_CACHE_BYTES`).
@@ -1188,6 +1207,16 @@ fn stored_to_ui(sm: &rune::store::StoredMessage) -> Option<UiMsg> {
 /// Chat-list summary of a message.
 fn preview_of(m: &Message) -> String {
     describe(m, None).unwrap_or_default()
+}
+
+/// Chat-list summary of a stored message (an unsent one says so, as it does
+/// when the operation arrives live).
+fn preview_of_stored(sm: &StoredMessage) -> String {
+    if sm.unsent {
+        UNSENT_TEXT.into()
+    } else {
+        preview_of(&sm.message)
+    }
 }
 
 /// Complete LINE's copy of a message we sent (which may still be sealed)
@@ -2474,6 +2503,67 @@ fn spawn_older(
     });
 }
 
+/// Stored messages tried per decryption retry pass.
+const DECRYPT_PAGE: usize = 100;
+
+/// Whether a failed decryption may succeed later: the key was not available
+/// yet, or fetching it failed transiently. Tampered, malformed or unsupported
+/// messages would fail forever and are not retried.
+fn retryable_kind(kind: Option<&rune::E2eeErrorKind>) -> bool {
+    use rune::E2eeErrorKind as Kind;
+    match kind {
+        Some(
+            Kind::Transient
+            | Kind::NoKeys
+            | Kind::MissingOwnKey { .. }
+            | Kind::NegotiationFailed { .. }
+            | Kind::PeerKeyUnavailable { .. },
+        ) => true,
+        Some(_) => false,
+        // Network/session failures before a key could be fetched.
+        None => true,
+    }
+}
+
+fn decryption_retryable(e: &rune::Error) -> bool {
+    retryable_kind(e.e2ee_kind())
+}
+
+/// Retry the stored messages of `chat` that are still sealed (or carry a
+/// decryption error). Keys may have arrived since they were stored; anything
+/// that opens goes back to the store and the screen.
+fn spawn_decrypt(client: Client, tx: mpsc::UnboundedSender<AppEvent>, store: Store, chat: String) {
+    tokio::spawn(async move {
+        let c = chat.clone();
+        let rows = match store.run(move |s| s.undecrypted_messages(&c, DECRYPT_PAGE)).await {
+            Ok(rows) => rows,
+            Err(e) => {
+                return drop(tx.send(AppEvent::Failed(
+                    Job::Decrypt(chat),
+                    format!("decryption retry failed: {e}"),
+                )));
+            }
+        };
+        let full = rows.len() >= DECRYPT_PAGE;
+        let mut opened = Vec::new();
+        let mut waiting = false;
+        for sm in rows {
+            match client.decrypt_message(&sm.message).await {
+                Ok(m) => opened.push(m),
+                Err(e) => {
+                    waiting |= decryption_retryable(&e);
+                    tracing::debug!(message = %sm.message.id, "decryption retry: {e}");
+                }
+            }
+        }
+        // More to do when a key may still arrive, or when opening some of a
+        // full page moved the window: retrying a page nothing opened and
+        // nothing may open would only fetch the same rows again.
+        let more = waiting || (!opened.is_empty() && full);
+        let _ = tx.send(AppEvent::Decrypted(chat, opened, more));
+    });
+}
+
 /// The operation stream, resuming at `from` (the stored position) so events
 /// that happened while rune was closed are replayed first.
 fn spawn_stream(client: Client, tx: mpsc::UnboundedSender<AppEvent>, from: Option<i64>) {
@@ -2604,13 +2694,21 @@ impl App {
             media: FetchQueue::default(),
             messages: HashMap::new(),
             loading: HashSet::new(),
+            decrypting: HashSet::new(),
+            decrypt_again: HashSet::new(),
             open: None,
             focus: Focus::Chats,
             input: TextInput::default(),
             scroll: 0,
             status: String::new(),
             status_since: None,
+            next_location_request: 1,
+            next_geocode_request: 1,
             quit: false,
+            accounts_dir: None,
+            session_path: None,
+            next_session: None,
+            add_account: false,
             sel: None,
             thumbs: PicCache::new(THUMB_CACHE_BYTES),
             full: HashMap::new(),
@@ -2684,6 +2782,14 @@ impl App {
                 app.picture_paths.entry(u.mid).or_insert(p);
             }
         }
+        // Messages left sealed by an earlier run may open with the keys this
+        // session loaded: retry them without waiting for their chat to open.
+        for chat in app.store.undecrypted_chats().unwrap_or_default() {
+            app.retry_decryption(&chat);
+        }
+        // Previews from history already in the store, not from the last run's
+        // (possibly sealed, or differently worded) chat rows.
+        app.previews_from_store();
         app.sort_chats(None);
         if !app.list_rows().is_empty() {
             app.list.select(Some(0));
@@ -3249,9 +3355,15 @@ impl App {
         self.jump_unread = has_unread;
         if !self.messages.contains_key(&mid) {
             let stored = self.store.messages(&mid, 200, None).unwrap_or_default();
+            let sealed = stored
+                .iter()
+                .any(|m| m.message.is_e2ee() || m.e2ee_error.is_some());
             if !stored.is_empty() {
                 self.messages
                     .insert(mid.clone(), stored.iter().filter_map(stored_to_ui).collect());
+            }
+            if sealed {
+                self.retry_decryption(&mid);
             }
         }
         if !self.read_marks.contains_key(&mid) {
@@ -3300,6 +3412,61 @@ impl App {
             last_seen: c.last_seen.clone(),
         };
         self.saved(self.store.upsert_chat(&row));
+    }
+
+    /// Take a chat's preview from `sm`, the chat's newest stored message,
+    /// unless the chat already points at a newer message (one the store does
+    /// not have yet). History in the store says more than a preview left from
+    /// when the message was only known sealed, or by an older rune: it is
+    /// decrypted, and its wording is the current one. The row is written back
+    /// so the preview survives a restart.
+    fn take_stored_preview(&mut self, chat: &str, sm: &StoredMessage) {
+        let text = preview_of_stored(sm);
+        let time = sm.message.created_time.unwrap_or(0);
+        let id = sm.message.id.clone();
+        let Some(c) = self.chats.iter_mut().find(|c| c.mid == chat) else {
+            return;
+        };
+        // A pending invitation has no messages: keep the invitation line.
+        if c.invited {
+            return;
+        }
+        let known = match c.last_id.as_deref() {
+            Some(last) => message_id_cmp(&id, last).is_ge(),
+            None if time > 0 => c.last_time == 0 || time >= c.last_time,
+            // A stored message with no time only fills a blank preview.
+            None => c.preview.is_empty(),
+        };
+        if !known {
+            return;
+        }
+        if c.preview == text && c.last_id.as_deref() == Some(id.as_str()) {
+            return;
+        }
+        c.preview = text.clone();
+        c.last_id = Some(id.clone());
+        c.last_time = c.last_time.max(time);
+        // Derived from the store, so a failed write only costs a recomputation.
+        let _ = self.store.update_chat(chat, |row| {
+            row.preview = text;
+            row.last_message_id = Some(id);
+            row.last_time = row.last_time.max(time);
+        });
+    }
+
+    /// The preview of one chat, from its stored history.
+    fn preview_from_store(&mut self, chat: &str) {
+        if let Ok(Some(sm)) = self.store.newest_message(chat) {
+            self.take_stored_preview(chat, &sm);
+        }
+    }
+
+    /// Every chat's preview, from what the store holds (at start-up, and when
+    /// the server's chat list is merged over it).
+    fn previews_from_store(&mut self) {
+        for (chat, sm) in self.store.newest_messages().unwrap_or_default() {
+            self.take_stored_preview(&chat, &sm);
+        }
     }
 
     /// Put the message line away with the open chat and bring back `to`'s.
@@ -3792,7 +3959,24 @@ impl App {
                 if self.typing.get(&chat).is_some_and(|(who, _)| *who == m.from) {
                     self.typing.remove(&chat);
                 }
-                if let Some(ui) = to_ui(m, op.e2ee_error.as_ref().map(|e| e.detail.as_str())) {
+                // A re-delivered copy (replay, full sync, fetch) may decrypt now
+                // where it could not before: show what just opened, else the
+                // store's best copy, never a sealed/error one over a decrypted
+                // message.
+                let err = op.e2ee_error.as_ref().map(|e| e.detail.as_str());
+                let ui = if !fresh && !m.is_e2ee() && err.is_none() {
+                    to_ui(m, None)
+                } else if fresh {
+                    to_ui(m, err)
+                } else {
+                    self.store
+                        .message(&m.id)
+                        .ok()
+                        .flatten()
+                        .and_then(|sm| stored_to_ui(&sm))
+                        .or_else(|| to_ui(m, err))
+                };
+                if let Some(ui) = ui {
                     let mine = m.from == self.me;
                     let new = self
                         .messages
@@ -3835,6 +4019,14 @@ impl App {
                         }
                     }
                     self.persist_chat(&chat);
+                }
+                match &op.e2ee_error {
+                    // A key that cannot arrive in this run would only be
+                    // retried forever; the next start/login tries once more.
+                    Some(f) if retryable_kind(Some(&f.kind)) => self.retry_decryption(&chat),
+                    Some(_) => {}
+                    // This message opened: a key may have arrived for older ones.
+                    None => self.key_maybe_available(&chat),
                 }
             }
             OpEvent::Read {
@@ -4209,39 +4401,70 @@ impl App {
         let preview = msg.text.clone();
         let time = msg.time;
         let id = (!msg.id.is_empty()).then(|| msg.id.clone());
+        // A copy delivered again replaces the one shown in place (a later
+        // decryption, fresher reactions), never adding a second row or a
+        // second unread count. Pictures fetched for the old copy are dropped
+        // when its media changed (a sealed image that opened).
+        let mut fresh = true;
+        let mut update_chat = true;
+        let mut drop_media = None;
         match self.messages.get_mut(chat) {
-            Some(list) => {
-                if list.iter().any(|m| m.id == msg.id && !msg.id.is_empty()) {
-                    return;
+            Some(list) => match list.iter().position(|m| !msg.id.is_empty() && m.id == msg.id) {
+                Some(pos) => {
+                    // Nothing new (a replay of a stored message): no repaint,
+                    // no chat-list sort.
+                    if list[pos] == msg {
+                        return;
+                    }
+                    if list[pos].raw != msg.raw {
+                        drop_media = id.clone();
+                    }
+                    list[pos] = msg;
+                    fresh = false;
                 }
-                list.push(msg);
-            }
+                None => list.push(msg),
+            },
             None => {
                 // No list to deduplicate against: a message no newer than the
-                // chat's newest is not news (e.g. replayed).
+                // chat's newest is not news (e.g. replayed). If it is that
+                // newest message, it may still replace a stale preview.
                 let known = self
                     .chats
                     .iter()
                     .find(|c| c.mid == chat)
-                    .and_then(|c| c.last_id.as_deref());
-                if let (Some(id), Some(newest)) = (id.as_deref(), known)
+                    .and_then(|c| c.last_id.clone());
+                if let (Some(id), Some(newest)) = (id.as_deref(), known.as_deref())
                     && message_id_cmp(id, newest).is_le()
                 {
-                    return;
+                    fresh = false;
+                    update_chat = id == newest;
                 }
                 // The open chat is fetching its history (nothing was stored):
                 // show the message now, the history merges in when it lands.
-                if self.open.as_deref() == Some(chat) {
+                if update_chat && self.open.as_deref() == Some(chat) {
                     self.messages.insert(chat.to_owned(), vec![msg]);
                 }
             }
         }
+        if let Some(id) = drop_media {
+            self.thumbs.remove(&id);
+            self.full.remove(&id);
+            self.full_lru.retain(|x| x != &id);
+            self.pending.remove(&id);
+            self.qr.remove(&id);
+        }
+        if !update_chat {
+            return;
+        }
         let selected = self.selected_mid();
         // The open chat counts too while receipts are off: nothing there is marked read.
-        let counted = unread && (self.open.as_deref() != Some(chat) || !self.read_receipts());
+        let counted = fresh && unread && (self.open.as_deref() != Some(chat) || !self.read_receipts());
         match self.chats.iter_mut().find(|c| c.mid == chat) {
             Some(c) => {
-                if time >= c.last_time {
+                let newest = id
+                    .as_deref()
+                    .is_none_or(|id| c.last_id.as_deref().is_none_or(|l| message_id_cmp(id, l).is_ge()));
+                if time > c.last_time || (time == c.last_time && newest) {
                     c.preview = preview;
                     c.last_time = time;
                     c.last_id = id.or(c.last_id.take());
@@ -4419,11 +4642,40 @@ impl App {
         self.retry.failed(job, Instant::now());
     }
 
+    /// A message is still sealed (or failed to decrypt): try its chat's stored
+    /// messages again soon. A pass already running is asked to repeat.
+    fn retry_decryption(&mut self, chat: &str) {
+        if self.decrypting.contains(chat) {
+            self.decrypt_again.insert(chat.to_owned());
+        } else {
+            self.retry.ensure(Job::Decrypt(chat.to_owned()), Instant::now());
+        }
+    }
+
+    /// Something happened in `chat` that may carry the missing key (a live
+    /// message opened there): retry its failed messages now if one is waiting.
+    fn key_maybe_available(&mut self, chat: &str) {
+        let job = Job::Decrypt(chat.to_owned());
+        if !self.retry.contains(&job) {
+            return;
+        }
+        if self.decrypting.contains(chat) {
+            self.decrypt_again.insert(chat.to_owned());
+        } else {
+            self.retry.hurry(&job, Instant::now());
+        }
+    }
+
     /// A background load failed: say so and queue it.
     fn on_failed(&mut self, job: Job, msg: String) {
         if let Job::History(chat) = &job {
             // Still `stale`/`resync`: the next attempt (or opening it again) fetches it.
             self.loading.remove(chat);
+        }
+        if let Job::Decrypt(chat) = &job {
+            // The pass is over (it could not even read the store); let the
+            // queued retry start a new one instead of thinking one runs.
+            self.decrypting.remove(chat);
         }
         let wait = self.retry.failed(job, Instant::now());
         self.status = format!("{msg} — retrying in {}s", wait.as_secs().max(1));
@@ -4524,6 +4776,14 @@ impl App {
                         self.flush_receipts();
                     } else {
                         self.retry.forget(&Job::Receipt(chat));
+                    }
+                }
+                Job::Decrypt(chat) => {
+                    if self.decrypting.insert(chat.clone()) {
+                        spawn_decrypt(self.client.clone(), self.tx.clone(), self.store.clone(), chat);
+                    } else {
+                        // Another pass is running; ask it to look again after.
+                        self.decrypt_again.insert(chat);
                     }
                 }
                 Job::ServerSettings => {
@@ -4663,20 +4923,31 @@ impl App {
                 self.loading.remove(&chat);
                 self.stale.remove(&chat);
                 self.resync.remove(&chat);
+                let sealed = msgs.iter().any(|m| m.is_e2ee());
                 self.saved(self.store.put_messages(&chat, &msgs, None));
                 // The store now has everything (stored + fetched + live), in order;
                 // anything shown but not stored (no id yet) stays.
                 let keep = self.messages.get(&chat).map_or(0, Vec::len).max(200);
                 self.reload_from_store(&chat, keep);
+                // The chat-list line follows the history now stored (decrypted,
+                // and worded by this rune).
+                self.preview_from_store(&chat);
+                if sealed {
+                    self.retry_decryption(&chat);
+                }
                 if self.status == "loading…" {
                     self.status.clear();
                 }
             }
             AppEvent::Older(chat, msgs, done) => {
                 self.older_loading.remove(&chat);
+                let sealed = msgs.iter().any(|m| m.is_e2ee());
                 self.saved(self.store.put_messages(&chat, &msgs, None));
                 let ui: Vec<UiMsg> = msgs.iter().filter_map(|m| to_ui(m, None)).collect();
                 let n = self.prepend(&chat, ui);
+                if sealed {
+                    self.retry_decryption(&chat);
+                }
                 if done {
                     // Nothing older on the server (the store was read before asking it).
                     self.no_older.insert(chat);
@@ -4686,6 +4957,28 @@ impl App {
                 } else {
                     format!("{n} older messages")
                 };
+            }
+            AppEvent::Decrypted(chat, msgs, more) => {
+                self.decrypting.remove(&chat);
+                let mut changed = false;
+                if !msgs.is_empty() {
+                    self.saved(self.store.put_messages(&chat, &msgs, None));
+                }
+                for m in &msgs {
+                    if let Some(ui) = to_ui(m, None) {
+                        self.push_message(&chat, ui, false);
+                        changed = true;
+                    }
+                }
+                if changed {
+                    self.persist_chat(&chat);
+                }
+                let again = self.decrypt_again.remove(&chat);
+                if more || again {
+                    self.retry_later(Job::Decrypt(chat));
+                } else {
+                    self.loaded(&Job::Decrypt(chat));
+                }
             }
             AppEvent::Incoming(op) => {
                 self.loaded(&Job::Stream);
@@ -4733,6 +5026,8 @@ impl App {
             }
             AppEvent::Status(s) => self.status = s,
             AppEvent::Found(found) => self.on_found(*found),
+            AppEvent::CurrentLocation(request, result) => self.on_current_location(request, result),
+            AppEvent::Geocoded(request, address) => self.on_geocoded(request, address),
             AppEvent::Terminate => self.quit = true,
             AppEvent::Invitations(chats, full) => {
                 if full {
@@ -5043,6 +5338,9 @@ impl App {
             }
             self.persist_chat(&s.mid);
         }
+        // The merge replaces stored rows with the server's last messages;
+        // history already here is the better summary of the same message.
+        self.previews_from_store();
         self.sort_chats(selected);
         let visible_len = self.list_rows().len();
         if self.list.selected().is_none() && visible_len > 0 {
@@ -6100,6 +6398,9 @@ impl App {
             Cmd::FindInChat => self.open.is_some(),
             Cmd::OpenLink => msg.is_some_and(|m| !self.links_of(m).is_empty()),
             Cmd::PlayPause => self.viewer_plays() || self.viewer_animates(),
+            Cmd::CurrentLocation => {
+                matches!(&self.modal, Some(Modal::Form(form)) if form.kind == modal::FormKind::Location)
+            }
             Cmd::ResetKey => matches!(
                 &self.modal,
                 Some(Modal::Shortcuts(p)) if p.selected().is_some_and(|(t, c)| self.keys.is_custom(t, c))
@@ -7296,11 +7597,54 @@ async fn read_session(path: &str) -> Result<Option<Session>, String> {
     }
 }
 
+enum RunExit {
+    Quit,
+    Switch(PathBuf),
+    AddAccount,
+}
+
+fn move_account_data(
+    session_path: &Path,
+    account_session: &Path,
+    move_store: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let directory = account_session
+        .parent()
+        .ok_or("account session has no parent directory")?;
+    make_private_dir(directory)?;
+    let mut sources = vec![(session_path.to_owned(), account_session.to_owned())];
+    if move_store {
+        let old_db = session_path.with_extension("db");
+        let new_db = account_session.with_extension("db");
+        sources.push((old_db.clone(), new_db.clone()));
+        for suffix in ["-wal", "-shm"] {
+            sources.push((
+                PathBuf::from(format!("{}{suffix}", old_db.display())),
+                PathBuf::from(format!("{}{suffix}", new_db.display())),
+            ));
+        }
+    }
+
+    let mut moved = Vec::new();
+    for (from, to) in sources {
+        if from.exists() {
+            if let Err(e) = std::fs::rename(&from, &to) {
+                for (moved_from, moved_to) in moved.into_iter().rev() {
+                    let _ = std::fs::rename(moved_to, moved_from);
+                }
+                return Err(format!("cannot move account data {}: {e}", from.display()).into());
+            }
+            moved.push((from, to));
+        }
+    }
+    Ok(())
+}
+
 async fn run(
     mut terminal: DefaultTerminal,
     mut app: App,
     mut rx: mpsc::UnboundedReceiver<AppEvent>,
-) -> std::io::Result<()> {
+) -> std::io::Result<RunExit> {
     let mut keys = EventStream::new();
     let mut last_burst: Option<Instant> = None;
     let mut tick = tokio::time::interval(Duration::from_secs(30));
@@ -7409,7 +7753,16 @@ async fn run(
     }
     app.save_open_draft();
     app.plugins.shutdown_all();
-    failure.map_or(Ok(()), Err)
+    if let Some(e) = failure {
+        return Err(e);
+    }
+    Ok(if app.add_account {
+        RunExit::AddAccount
+    } else if let Some(path) = app.next_session {
+        RunExit::Switch(path)
+    } else {
+        RunExit::Quit
+    })
 }
 
 /// SIGTERM (`kill`, a system shutdown) and SIGHUP (the terminal window
@@ -7546,8 +7899,25 @@ async fn start() -> Result<(), Box<dyn std::error::Error>> {
         show_missing_wasm(&problem);
         return Err(problem.to_string().into());
     }
-    let session_path = cli::session_path(opts.session.as_deref(), cli::data_home());
-    let path = session_path.to_string_lossy().into_owned();
+    let accounts_dir = data_dir.as_ref().map(|d| d.join("accounts"));
+    if let Some(accounts) = &accounts_dir
+        && let Err(e) = make_private_dir(accounts)
+    {
+        return Err(format!("cannot create account directory {}: {e}", accounts.display()).into());
+    }
+    if opts.add_account {
+        let accounts = accounts_dir
+            .as_deref()
+            .ok_or("account management requires the rune data directory")?;
+        let path = create_account(accounts).await?;
+        return restart_with_session(&opts, &path);
+    }
+    let mut session_path = if opts.session.is_none() {
+        cli::default_session_path(accounts_dir.as_deref(), cli::data_home())?
+    } else {
+        cli::session_path(opts.session.as_deref(), cli::data_home())
+    };
+    let mut path = session_path.to_string_lossy().into_owned();
     let session = match read_session(&path).await? {
         Some(s) => s,
         None => {
@@ -7559,6 +7929,32 @@ async fn start() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     let client = session.into_client(Config::default())?;
+    let me = match client.my_mid() {
+        Some(m) => m,
+        None => client.profile().await?.mid,
+    };
+    // Upgrade the old single-session layout into the account directory once
+    // LINE's own display name and MID are known. The store moves with it.
+    if opts.session.is_none()
+        && let Some(accounts) = accounts_dir.as_deref()
+        && session_path.parent().and_then(Path::parent) != Some(accounts)
+    {
+        let profile = client.profile().await?;
+        let directory = cli::account_directory(accounts, &profile.display_name, &me);
+        let account_session = directory.join("session.json");
+        if !account_session.exists() {
+            move_account_data(&session_path, &account_session, opts.db.is_none())?;
+            Session::from_client(&client).save_async(&account_session).await?;
+        }
+        cli::save_active_account(accounts, &account_session)?;
+        session_path = account_session;
+        path = session_path.to_string_lossy().into_owned();
+    }
+    if let Some(accounts) = accounts_dir.as_deref()
+        && session_path.parent().and_then(Path::parent) == Some(accounts)
+    {
+        cli::save_active_account(accounts, &session_path)?;
+    }
     let (tx, rx) = mpsc::unbounded_channel();
     spawn_signal_watch(tx.clone());
     // Persist refreshed tokens; a failure is shown, since the next start
@@ -7575,11 +7971,6 @@ async fn start() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     });
-    let me = match client.my_mid() {
-        Some(m) => m,
-        None => client.profile().await?.mid,
-    };
-
     // The local store: next to the session unless told otherwise.
     let store = if opts.no_store {
         Store::open_in_memory()?
@@ -7674,6 +8065,8 @@ async fn start() -> Result<(), Box<dyn std::error::Error>> {
     }));
     let plugin_dir = opts.plugins.clone().or_else(plugins::default_dir);
     let mut app = App::new(client, me, tx, store.clone());
+    app.accounts_dir = accounts_dir.clone();
+    app.session_path = Some(session_path);
     app.plugins = plugins::Plugins::new(store, plugin_dir, opts.no_plugins, keymap::CORE_COMMANDS);
     app.start_plugins();
     app.no_read_receipts_flag = !opts.read_receipts;
@@ -7691,7 +8084,107 @@ async fn start() -> Result<(), Box<dyn std::error::Error>> {
     let result = run(terminal, app, rx).await;
     disable_terminal_modes(keyboard_enhancement, mouse);
     ratatui::restore();
-    Ok(result?)
+    match result? {
+        RunExit::Quit => Ok(()),
+        RunExit::Switch(path) => restart_with_session(&opts, &path),
+        RunExit::AddAccount => restart_for_add(&opts),
+    }
+}
+
+async fn create_account(accounts: &std::path::Path) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let pending = accounts.join(format!(".pending-{}", std::process::id()));
+    make_private_dir(&pending)?;
+    let pending_session = pending.join("session.json");
+    let session = login(&pending_session.to_string_lossy()).await?;
+    let client = session.clone().into_client(Config::default())?;
+    let profile = client.profile().await?;
+    let directory = cli::account_directory(accounts, &profile.display_name, &profile.mid);
+    let target = directory.join("session.json");
+    if target.exists() {
+        std::fs::remove_dir_all(&pending)?;
+        return Ok(target);
+    }
+    make_private_dir(&directory)?;
+    Session::from_client(&client).save_async(&target).await?;
+    std::fs::remove_dir_all(&pending)?;
+    cli::save_active_account(accounts, &target)?;
+    Ok(target)
+}
+
+fn restart_with_session(
+    opts: &cli::Options,
+    session: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    restart_process(opts, Some(session), false)
+}
+
+fn restart_for_add(opts: &cli::Options) -> Result<(), Box<dyn std::error::Error>> {
+    restart_process(opts, None, true)
+}
+
+fn restart_process(
+    opts: &cli::Options,
+    session: Option<&std::path::Path>,
+    add_account: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::ffi::OsString;
+
+    let mut args = Vec::<OsString>::new();
+    if !opts.read_receipts {
+        args.push("--no-read-receipts".into());
+    }
+    if !opts.graphics {
+        args.push("--no-graphics".into());
+    }
+    if !opts.mouse {
+        args.push("--no-mouse".into());
+    }
+    let mode = match opts.cells {
+        CellMode::Half => "half",
+        CellMode::Quadrant => "quadrant",
+        CellMode::Sextant => "sextant",
+    };
+    args.extend(["--cells".into(), mode.into()]);
+    if let Some(db) = &opts.db {
+        args.extend(["--db".into(), db.as_os_str().to_owned()]);
+    }
+    if opts.no_store {
+        args.push("--no-store".into());
+    }
+    if let Some(log) = &opts.log {
+        args.extend(["--log".into(), log.as_os_str().to_owned()]);
+    }
+    if let Some(plugins) = &opts.plugins {
+        args.extend(["--plugins".into(), plugins.as_os_str().to_owned()]);
+    }
+    if opts.no_plugins {
+        args.push("--no-plugins".into());
+    }
+    if opts.default_keys {
+        args.push("--default-keys".into());
+    }
+    if add_account {
+        args.push("--internal-add-account".into());
+    }
+    if let Some(session) = session {
+        args.push(session.as_os_str().to_owned());
+    }
+    let mut command = std::process::Command::new(std::env::current_exe()?);
+    command.args(args);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        Err(command.exec().into())
+    }
+    #[cfg(not(unix))]
+    {
+        let status = command.status()?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("rune-tui replacement exited with {status}").into())
+        }
+    }
 }
 
 /// Send `tracing` output (the library's and ours) to `path`, appending,
@@ -7829,6 +8322,130 @@ mod tests {
         assert_eq!(a.status, "history failed: offline — retrying in 2s");
         // Messages already shown stay.
         assert_eq!(a.messages["Ua"].len(), 3);
+    }
+
+    #[test]
+    fn a_failed_decryption_is_retried_and_replaced() {
+        let mut a = app();
+        let mut sealed = sent("10", "Ua", "Ume", "");
+        sealed.text = None;
+        sealed.chunks = Some(vec!["AAAA".into(); 5]);
+        sealed.content_metadata.insert("e2eeVersion".into(), "2".into());
+        let mut failed = op(serde_json::json!({"revision": 1, "type": 26, "message": sealed}));
+        failed.e2ee_error = Some(rune::E2eeFailure {
+            kind: rune::E2eeErrorKind::PeerKeyUnavailable {
+                mid: "Ua".into(),
+                key_id: 7,
+            },
+            detail: "no key yet".into(),
+        });
+        a.on_operation(failed);
+        // Temporary failure: shown as such and kept for another pass, not
+        // written over the sealed original.
+        assert_eq!(
+            a.messages["Ua"].last().unwrap().text,
+            "🔒 [cannot decrypt: no key yet]"
+        );
+        assert!(a.retry.contains(&Job::Decrypt("Ua".into())));
+        let stored = a.store.message("10").unwrap().unwrap();
+        assert!(stored.message.is_e2ee());
+        assert_eq!(stored.e2ee_error.as_deref(), Some("no key yet"));
+
+        // The key arrives: the retry opens it and replaces the error everywhere.
+        let mut opened = sent("10", "Ua", "Ume", "hello");
+        opened.created_time = stored.message.created_time;
+        a.on_event(AppEvent::Decrypted("Ua".into(), vec![opened], false));
+        let shown: Vec<&UiMsg> = a.messages["Ua"].iter().filter(|m| m.id == "10").collect();
+        assert_eq!(shown.len(), 1, "no duplicate row");
+        assert_eq!(shown[0].text, "hello");
+        assert_eq!(a.chats.iter().find(|c| c.mid == "Ua").unwrap().preview, "hello");
+        let stored = a.store.message("10").unwrap().unwrap();
+        assert_eq!(stored.message.text.as_deref(), Some("hello"));
+        assert_eq!(stored.e2ee_error, None);
+        assert!(!a.retry.contains(&Job::Decrypt("Ua".into())));
+    }
+
+    #[test]
+    fn a_failed_replay_never_hides_a_decrypted_message() {
+        let mut a = app();
+        let plain = sent("10", "Ua", "Ume", "already read");
+        a.store.put_message("Ua", &plain, None).unwrap();
+        a.messages
+            .get_mut("Ua")
+            .unwrap()
+            .push(to_ui(&plain, None).unwrap());
+        // A replayed copy is still sealed and its key cannot be fetched now.
+        let mut sealed = plain.clone();
+        sealed.text = None;
+        sealed.chunks = Some(vec!["AAAA".into(); 5]);
+        sealed.content_metadata.insert("e2eeVersion".into(), "2".into());
+        let mut replay = op(serde_json::json!({"revision": 2, "type": 26, "message": sealed}));
+        replay.e2ee_error = Some(rune::E2eeFailure {
+            kind: rune::E2eeErrorKind::PeerKeyUnavailable {
+                mid: "Ua".into(),
+                key_id: 7,
+            },
+            detail: "key retired".into(),
+        });
+        a.on_operation(replay);
+        let shown: Vec<&UiMsg> = a.messages["Ua"].iter().filter(|m| m.id == "10").collect();
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].text, "already read");
+        let stored = a.store.message("10").unwrap().unwrap();
+        assert_eq!(stored.message.text.as_deref(), Some("already read"));
+        assert_eq!(stored.e2ee_error, None);
+    }
+
+    #[test]
+    fn restart_retries_messages_left_sealed() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .upsert_chat(&ChatRow {
+                mid: "Ua".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut sealed = sent("10", "Ua", "Ume", "");
+        sealed.text = None;
+        sealed.chunks = Some(vec!["AAAA".into(); 5]);
+        store.put_message("Ua", &sealed, Some("no key yet")).unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let a = App::new(Client::new(Config::default()).unwrap(), "Ume".into(), tx, store);
+        assert!(a.retry.contains(&Job::Decrypt("Ua".into())));
+    }
+
+    #[test]
+    fn a_permanent_decryption_failure_is_not_retried() {
+        let mut a = app();
+        let mut sealed = sent("10", "Ua", "Ume", "");
+        sealed.text = None;
+        sealed.chunks = Some(vec!["AAAA".into(); 5]);
+        sealed.content_metadata.insert("e2eeVersion".into(), "2".into());
+        let mut bad = op(serde_json::json!({"revision": 1, "type": 26, "message": sealed}));
+        bad.e2ee_error = Some(rune::E2eeFailure {
+            kind: rune::E2eeErrorKind::DecryptionFailed,
+            detail: "Ciphertext MAC is invalid".into(),
+        });
+        a.on_operation(bad);
+        // Shown (the user can see it was refused), but a retry could never help.
+        assert_eq!(
+            a.messages["Ua"].last().unwrap().text,
+            "🔒 [cannot decrypt: Ciphertext MAC is invalid]"
+        );
+        assert!(!a.retry.contains(&Job::Decrypt("Ua".into())));
+    }
+
+    #[test]
+    fn sealed_history_queues_a_decryption_retry() {
+        let mut a = app();
+        let mut sealed = sent("10", "Ua", "Ume", "");
+        sealed.text = None;
+        sealed.chunks = Some(vec!["AAAA".into(); 5]);
+        sealed.content_metadata.insert("e2eeVersion".into(), "2".into());
+        a.on_event(AppEvent::History("Ua".into(), vec![sealed]));
+        assert!(a.retry.contains(&Job::Decrypt("Ua".into())));
+        // The sealed original is kept (history decryption failures are silent).
+        assert!(a.store.message("10").unwrap().unwrap().message.is_e2ee());
     }
 
     #[test]
@@ -9310,6 +9927,232 @@ mod tests {
         assert_eq!(a.input, "?mjkq");
     }
 
+    fn pending_location_form(request: u64) -> modal::Form {
+        modal::Form {
+            title: " Send a location ".into(),
+            kind: modal::FormKind::Location,
+            fields: [
+                ("Title", ""),
+                ("Address", ""),
+                ("Latitude", "1"),
+                ("Longitude", "2"),
+            ]
+            .into_iter()
+            .map(|(label, value)| modal::Field {
+                label: label.into(),
+                value: value.into(),
+                hint: "".into(),
+            })
+            .collect(),
+            sel: 2,
+            error: None,
+            location_request: Some(modal::LocationRequest {
+                id: request,
+                coordinate_edit_revision: 0,
+            }),
+            coordinate_edit_revision: 0,
+            geocode: modal::Geocode::default(),
+        }
+    }
+
+    #[test]
+    fn current_location_fills_editable_coordinates_in_the_open_form() {
+        let mut a = app();
+        a.modal = Some(Modal::Form(pending_location_form(4)));
+
+        a.handle_event(AppEvent::CurrentLocation(
+            4,
+            Ok(location::Coordinates {
+                latitude: 13.7466,
+                longitude: 100.5347,
+            }),
+        ));
+
+        let Some(Modal::Form(form)) = &a.modal else {
+            panic!("location form stays open")
+        };
+        assert_eq!(form.fields[2].value.as_str(), "13.7466");
+        assert_eq!(form.fields[3].value.as_str(), "100.5347");
+        assert!(form.location_request.is_none());
+        assert!(form.error.is_none());
+        a.modal_key(KeyEvent::new(KeyCode::Char('5'), KeyModifiers::NONE));
+        let Some(Modal::Form(form)) = &a.modal else {
+            panic!("location form stays open")
+        };
+        assert_eq!(form.fields[2].value.as_str(), "13.74665");
+    }
+
+    fn location_form(a: &App) -> &modal::Form {
+        match &a.modal {
+            Some(Modal::Form(form)) => form,
+            _ => panic!("location form stays open"),
+        }
+    }
+
+    #[test]
+    fn address_lookup_is_off_until_turned_on() {
+        let mut a = app();
+        assert!(!a.prefs.lookup_addresses);
+        a.modal = Some(Modal::Form(pending_location_form(1)));
+        a.modal_key(KeyEvent::new(KeyCode::Char('5'), KeyModifiers::NONE));
+        assert_eq!(
+            location_form(&a).geocode.pending,
+            None,
+            "no coordinates leave unasked"
+        );
+    }
+
+    #[test]
+    fn address_lookup_never_replaces_a_typed_address() {
+        let mut a = app();
+        a.prefs.lookup_addresses = true;
+        a.modal = Some(Modal::Form(pending_location_form(1)));
+        a.modal_key(KeyEvent::new(KeyCode::Char('5'), KeyModifiers::NONE));
+        let first = location_form(&a).geocode.pending.expect("lookup started");
+        assert_eq!((first.lat, first.lon), (15.0, 2.0));
+        // A result fills an empty address field.
+        a.handle_event(AppEvent::Geocoded(first.id, Some("Old Town".into())));
+        assert_eq!(location_form(&a).fields[1].value.as_str(), "Old Town");
+
+        // New coordinates: their lookup replaces the address it filled …
+        a.modal_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        let second = location_form(&a).geocode.pending.unwrap();
+        assert_eq!((second.lat, second.lon), (1.0, 2.0));
+        a.handle_event(AppEvent::Geocoded(second.id, Some("New Town".into())));
+        assert_eq!(location_form(&a).fields[1].value.as_str(), "New Town");
+
+        // … but never one the user typed while it ran.
+        a.modal_key(KeyEvent::new(KeyCode::Char('7'), KeyModifiers::NONE));
+        let third = location_form(&a).geocode.pending.unwrap();
+        a.modal_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        a.modal_key(KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE));
+        a.handle_event(AppEvent::Geocoded(third.id, Some("Elsewhere".into())));
+        assert_eq!(location_form(&a).fields[1].value.as_str(), "New Town!");
+    }
+
+    #[test]
+    fn coordinates_changed_during_a_lookup_get_their_own() {
+        let mut a = app();
+        a.prefs.lookup_addresses = true;
+        a.modal = Some(Modal::Form(pending_location_form(1)));
+        a.modal_key(KeyEvent::new(KeyCode::Char('5'), KeyModifiers::NONE));
+        let first = location_form(&a).geocode.pending.unwrap();
+        // Typed while the first one runs: no second request yet.
+        a.modal_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        assert_eq!(location_form(&a).geocode.pending, Some(first));
+        // The first one's end starts the lookup of what the fields hold now;
+        // a failed lookup leaves the address alone.
+        a.handle_event(AppEvent::Geocoded(first.id, None));
+        let next = location_form(&a).geocode.pending.expect("follow-up lookup");
+        assert_ne!(next.id, first.id);
+        assert_eq!((next.lat, next.lon), (1.0, 2.0));
+        assert_eq!(location_form(&a).fields[1].value.as_str(), "");
+        // A stale answer is ignored.
+        a.handle_event(AppEvent::Geocoded(first.id, Some("stale".into())));
+        assert_eq!(location_form(&a).fields[1].value.as_str(), "");
+    }
+
+    #[test]
+    fn current_location_does_not_replace_coordinates_edited_while_pending() {
+        let mut a = app();
+        a.modal = Some(Modal::Form(pending_location_form(5)));
+        a.modal_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
+        a.modal_paste("4");
+        assert!(matches!(
+            &a.modal,
+            Some(Modal::Form(form)) if form.coordinate_edit_revision == 2
+        ));
+
+        a.handle_event(AppEvent::CurrentLocation(
+            5,
+            Ok(location::Coordinates {
+                latitude: 13.7466,
+                longitude: 100.5347,
+            }),
+        ));
+
+        let Some(Modal::Form(form)) = &a.modal else {
+            panic!("location form stays open")
+        };
+        assert_eq!(form.fields[2].value.as_str(), "134");
+        assert_eq!(form.fields[3].value.as_str(), "2");
+        assert!(form.location_request.is_none());
+        assert!(a.status.contains("kept your coordinate edits"));
+    }
+
+    #[test]
+    fn denied_and_stale_location_results_leave_the_form_usable() {
+        let mut a = app();
+        a.modal = Some(Modal::Form(pending_location_form(6)));
+
+        a.handle_event(AppEvent::CurrentLocation(
+            7,
+            Err(location::LocationError::PermissionDenied),
+        ));
+        assert!(matches!(
+            &a.modal,
+            Some(Modal::Form(form)) if form.location_request.is_some() && form.error.is_none()
+        ));
+
+        a.handle_event(AppEvent::CurrentLocation(
+            6,
+            Err(location::LocationError::PermissionDenied),
+        ));
+        let Some(Modal::Form(form)) = &a.modal else {
+            panic!("location form stays open")
+        };
+        assert_eq!(form.fields[2].value.as_str(), "1");
+        assert_eq!(form.fields[3].value.as_str(), "2");
+        assert!(form.location_request.is_none());
+        assert!(form.error.as_deref().unwrap().contains("denied"));
+
+        a.modal = None;
+        a.handle_event(AppEvent::CurrentLocation(
+            6,
+            Ok(location::Coordinates {
+                latitude: 13.0,
+                longitude: 100.0,
+            }),
+        ));
+        assert!(a.modal.is_none());
+    }
+
+    #[test]
+    fn invalid_current_location_result_does_not_replace_manual_values() {
+        let mut a = app();
+        a.modal = Some(Modal::Form(pending_location_form(9)));
+
+        a.handle_event(AppEvent::CurrentLocation(
+            9,
+            Ok(location::Coordinates {
+                latitude: f64::NAN,
+                longitude: 100.0,
+            }),
+        ));
+
+        let Some(Modal::Form(form)) = &a.modal else {
+            panic!("location form stays open")
+        };
+        assert_eq!(form.fields[2].value.as_str(), "1");
+        assert_eq!(form.fields[3].value.as_str(), "2");
+        assert!(form.error.as_deref().unwrap().contains("invalid coordinates"));
+    }
+
+    #[test]
+    fn current_location_shortcut_is_available_only_in_location_form() {
+        let mut a = app();
+        assert!(!a.available(keymap::Cmd::CurrentLocation));
+        a.modal = Some(Modal::Form(pending_location_form(8)));
+        assert!(a.available(keymap::Cmd::CurrentLocation));
+        assert_eq!(
+            keymap::resolve(
+                keymap::Ctx::Form,
+                &KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL)
+            ),
+            Some(keymap::Cmd::CurrentLocation)
+        );
+    }
+
     #[test]
     fn help_opens_from_chat_list_and_f1_works_while_typing() {
         let mut a = app();
@@ -9406,6 +10249,9 @@ mod tests {
             }],
             sel: 0,
             error: None,
+            location_request: None,
+            coordinate_edit_revision: 0,
+            geocode: modal::Geocode::default(),
         }));
         key_with_modifiers(&mut a, KeyCode::Char('c'), KeyModifiers::CONTROL);
         assert!(a.quit);
@@ -9508,6 +10354,7 @@ mod tests {
                 "Plugins",
                 "Pin lists",
                 "My profile",
+                "Accounts",
                 "New group",
                 "Quit\tCtrl-c",
             ] {
@@ -9570,6 +10417,41 @@ mod tests {
         ctrl_x(&mut a);
         choose(&mut a, "Read receipts");
         assert_ne!(a.read_receipts(), before);
+    }
+
+    #[test]
+    fn account_manager_switches_adds_and_removes_inactive_accounts() {
+        let root = std::env::temp_dir().join(format!("rune-account-menu-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let active = root.join("Alice~U1");
+        let other = root.join("Bob~U2");
+        std::fs::create_dir_all(&active).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(active.join("session.json"), "{}").unwrap();
+        std::fs::write(other.join("session.json"), "{}").unwrap();
+
+        let mut a = app();
+        a.accounts_dir = Some(root.clone());
+        a.session_path = Some(active.join("session.json"));
+        a.run_action(Action::Accounts);
+        let Some(Modal::Menu(menu)) = &a.modal else {
+            panic!("account manager menu")
+        };
+        assert!(menu.items.iter().any(|(label, _)| label.contains("Alice")));
+        assert!(menu.items.iter().any(|(label, _)| label.contains("Bob")));
+        a.run_action(Action::SwitchAccount(other.join("session.json")));
+        assert!(a.quit);
+        assert_eq!(a.next_session, Some(other.join("session.json")));
+
+        let mut a = app();
+        a.accounts_dir = Some(root.clone());
+        a.session_path = Some(active.join("session.json"));
+        a.run_action(Action::ConfirmDeleteAccount(other.join("session.json")));
+        assert!(matches!(a.modal, Some(Modal::Confirm(_))));
+        a.run_action(Action::DeleteAccount(other.join("session.json")));
+        assert!(!other.exists());
+        assert!(active.join("session.json").exists());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]
@@ -10666,6 +11548,74 @@ mod tests {
         assert_eq!(a.chats[0].unread, 1, "receipts off: the server's count stands");
     }
 
+    /// A message with a chosen time, for preview tests.
+    fn at(id: &str, from: &str, to: &str, t: i64, text: &str) -> Message {
+        serde_json::from_value(serde_json::json!({"id": id, "from": from, "to": to,
+            "toType": if to.starts_with('C') { 2 } else { 0 }, "contentType": 0, "text": text,
+            "createdTime": t.to_string()}))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn previews_come_from_stored_history() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .upsert_chat(&ChatRow {
+                mid: "Ua".into(),
+                preview: "🔒 [sealed]".into(),
+                last_message_id: Some("102".into()),
+                last_time: 3000,
+                ..Default::default()
+            })
+            .unwrap();
+        let msgs = [
+            at("100", "Ua", "Ume", 1000, "old"),
+            at("101", "Ua", "Ume", 2000, "hello"),
+            at("102", "Ua", "Ume", 3000, "see you"),
+        ];
+        store.put_messages("Ua", &msgs, None).unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut a = App::new(
+            Client::new(Config::default()).unwrap(),
+            "Ume".into(),
+            tx,
+            store.clone(),
+        );
+        a.no_read_receipts_flag = true;
+        assert_eq!(a.chats[0].preview, "see you", "history, not the stale row");
+        assert_eq!(
+            store.chat("Ua").unwrap().unwrap().preview,
+            "see you",
+            "written back for the next run"
+        );
+
+        // The server knows a message the store does not have: it wins.
+        a.on_event(AppEvent::Chats(vec![ChatEntry {
+            mid: "Ua".into(),
+            last_id: Some("103".into()),
+            last_time: 4000,
+            preview: "newer".into(),
+            ..Default::default()
+        }]));
+        assert_eq!(a.chats[0].preview, "newer");
+        assert_eq!(a.chats[0].last_id.as_deref(), Some("103"));
+    }
+
+    #[tokio::test]
+    async fn fetched_history_becomes_the_preview() {
+        let mut a = app();
+        a.chats[0].preview = "🔒 [sealed]".into();
+        let history = vec![
+            at("100", "Ua", "Ume", 1000, "old"),
+            at("101", "Ua", "Ume", 2000, "hello"),
+            at("102", "Ua", "Ume", 3000, "see you"),
+        ];
+        a.on_event(AppEvent::History("Ua".into(), history));
+        assert_eq!(a.chats[0].preview, "see you");
+        assert_eq!(a.chats[0].last_id.as_deref(), Some("102"));
+        assert_eq!(a.chats[0].last_time, 3000);
+    }
+
     #[tokio::test]
     async fn a_live_message_in_an_unopened_chat_keeps_its_stored_history() {
         let store = Store::open_in_memory().unwrap();
@@ -10824,6 +11774,69 @@ mod tests {
         Session::default().save(&path).unwrap();
         assert!(read_session(p).await.unwrap().is_some());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn active_account_session_is_selected_and_loaded_without_login() {
+        let root = std::env::temp_dir().join(format!("rune-account-session-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let accounts = root.join("accounts");
+        let account = cli::account_directory(&accounts, "Alice", "U1");
+        std::fs::create_dir_all(&account).unwrap();
+        let path = account.join("session.json");
+        let session = Session::default();
+        session.save(&path).unwrap();
+        cli::save_active_account(&accounts, &path).unwrap();
+
+        let selected = cli::default_session_path(Some(&accounts), Some(root.clone())).unwrap();
+        assert_eq!(selected, path);
+        assert_eq!(
+            read_session(&selected.to_string_lossy()).await.unwrap(),
+            Some(session)
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn migrating_legacy_account_data_preserves_session_and_store_files() {
+        let root = std::env::temp_dir().join(format!("rune-account-migration-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let legacy = root.join("session.json");
+        let legacy_db = root.join("session.db");
+        let account_session = root.join("accounts/Alice~U1/session.json");
+        let account_db = account_session.with_extension("db");
+        let session = Session::default();
+        session.save(&legacy).unwrap();
+        for (path, value) in [
+            (legacy_db.clone(), b"database".as_slice()),
+            (
+                PathBuf::from(format!("{}-wal", legacy_db.display())),
+                b"wal".as_slice(),
+            ),
+            (
+                PathBuf::from(format!("{}-shm", legacy_db.display())),
+                b"shm".as_slice(),
+            ),
+        ] {
+            std::fs::write(path, value).unwrap();
+        }
+
+        move_account_data(&legacy, &account_session, true).unwrap();
+
+        assert!(!legacy.exists());
+        assert!(!legacy_db.exists());
+        assert_eq!(Session::load(&account_session).unwrap(), session);
+        assert_eq!(std::fs::read(&account_db).unwrap(), b"database");
+        assert_eq!(
+            std::fs::read(PathBuf::from(format!("{}-wal", account_db.display()))).unwrap(),
+            b"wal"
+        );
+        assert_eq!(
+            std::fs::read(PathBuf::from(format!("{}-shm", account_db.display()))).unwrap(),
+            b"shm"
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

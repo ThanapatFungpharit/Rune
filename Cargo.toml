@@ -38,6 +38,9 @@ unicode-width = { version = "0.2.3", optional = true }
 url = "2.5.8"
 wasmtime = { version = "50.0.1", default-features = false, features = ["cranelift", "runtime", "std", "parallel-compilation"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.14.2", default-features = false, features = ["location", "tokio"] }
+
 # Cranelift compiling the 2.3 MB ltsm.wasm is very slow unoptimized; build
 # dependencies with optimizations even in dev profiles.
 [profile.dev.package."*"]

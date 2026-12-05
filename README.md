@@ -183,20 +183,24 @@ updating or uninstalling:
 
 | Path                                   | What                                                    |
 |----------------------------------------|---------------------------------------------------------|
-| `~/.local/share/rune/session.json`     | your login: tokens and Letter Sealing keys (`0600`)    |
-| `~/.local/share/rune/session.db`       | decrypted messages, contacts, settings (`0600`)        |
+| `~/.local/share/rune/accounts/<name>/session.json` | account login: tokens and Letter Sealing keys (`0600`) |
+| `~/.local/share/rune/accounts/<name>/session.db`   | that account's decrypted messages and settings (`0600`) |
 | `~/.local/share/rune/plugins/`         | plugins                                                 |
 | `~/.config/rune/keys.json`             | your keyboard shortcuts                                 |
 | `~/.cache/rune/view/`                  | media you opened (pruned at start)                      |
 
 (`$XDG_DATA_HOME`, `$XDG_CONFIG_HOME` and `$XDG_CACHE_HOME` move them; the
-`rune` folder in the data directory is created owner-only at the first start.) A session path
-given on the command line overrides the default, and a `./session.json` in
-the current directory is still used while the default does not exist, so
-setups from before rune could be installed keep their login.
+`rune` folder in the data directory is created owner-only at the first start.) The
+main menu (`Ctrl-x` › *Accounts*) lists saved accounts, switches between them,
+adds another through QR login, or removes an inactive account and its local
+store after confirmation. A legacy `session.json` and its default store are
+moved into the account directory on first use. A session path given on the
+command line still overrides account selection.
 
-On Windows the same files live in `%LOCALAPPDATA%\rune\` (session, store,
-`plugins\`, `ltsm.wasm`), `%LOCALAPPDATA%\rune\cache\view\` and
+On Windows account sessions and stores live in
+`%LOCALAPPDATA%\rune\accounts\<name>\`; plugins and `ltsm.wasm` live in
+`%LOCALAPPDATA%\rune\`, and opened media in `%LOCALAPPDATA%\rune\cache\view\`.
+Shortcuts live in
 `%APPDATA%\rune\keys.json`; downloads go to `%USERPROFILE%\Downloads\rune`.
 Windows has no `0600`: the session and store are protected by your profile
 folder's permissions (you, SYSTEM and administrators), so keep them there.
@@ -423,7 +427,7 @@ cannot be changed, so a mistake can always be undone.
 |----------------------------------------------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `Ctrl-c`                                                                         | quit                                                                                                                                                            |
 | `?`, `F1`                                                                        | the keys of the current screen                                                                                                                                  |
-| `Ctrl-x`                                                                         | main menu: chat menu, send, find, new group, my profile, pin lists, read receipts, settings, plugins, shortcuts, quit                                           |
+| `Ctrl-x`                                                                         | main menu: chat menu, send, find, new group, my profile, accounts, pin lists, read receipts, settings, plugins, shortcuts, quit                                 |
 | `Ctrl-s`                                                                         | settings: notifications (this computer and LINE's), chats, shortcuts, account, plugins, storage                                                                |
 | `↑` `↓` / `j` `k`, wheel                                                         | move in the chat list / message list                                                                                                                            |
 | `PgUp` `PgDn` (chat list, people picker, settings, a group's members)            | a page up / down                                                                                                                                                |
@@ -466,6 +470,15 @@ cannot be changed, so a mistake can always be undone.
 | `/invite`, `/rename`, `/albums`, `/leave` (groups), `/mute`, `/unmute`           | the open chat's actions                                                                                                                                         |
 | `F1` while typing                                                                | the shortcuts, followed by every `/` command (plugins' included)                                                                                                |
 | `Ctrl-x` › *Plugins*, `Alt-<letter>`                                             | manage plugins in Settings › Plugins (install from Git, enable, configure, update, uninstall); plugin keys (rune itself never binds `Alt` letters)               |
+
+In the location dialog, `Ctrl-l` asks the Linux desktop location portal for a
+one-time device location (the operating system may ask you to grant access).
+The coordinates remain editable; if access is denied or no provider is
+available, enter them manually. Other platforms currently support manual
+coordinates only. With Settings › Chats › *Look up location addresses* turned
+on (it is off by default), the address field is filled from OpenStreetMap's
+Nominatim service, which means the coordinates are sent there; an address you
+type yourself is never replaced.
 
 **Plugins.** Plugins are WebAssembly modules in `~/.local/share/rune/plugins/<id>/`
 (`--plugins DIR` elsewhere, `--no-plugins` to start none). Installing one runs

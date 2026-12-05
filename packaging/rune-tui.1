@@ -18,6 +18,11 @@ It holds your tokens and Letter Sealing keys: keep it private.
 .PP
 Inside the app, \fBCtrl\-x\fR opens the main menu and \fB?\fR lists the keys
 of the screen you are on.
+.PP
+Choose \fBAccounts\fR from the main menu to switch accounts, add an account
+by QR login, or remove an inactive account and its local store. Accounts are
+stored separately under \fI$XDG_DATA_HOME/rune/accounts/\fR; each account
+directory contains its \fIsession.json\fR and \fIsession.db\fR.
 .SH OPTIONS
 .TP
 .B \-\-no\-read\-receipts
@@ -61,13 +66,12 @@ Show the options.
 Show the version.
 .SH FILES
 .TP
-.I $XDG_DATA_HOME/rune/session.json
-The default \fISESSION\fR (\fI~/.local/share/rune/\fR when
-\fBXDG_DATA_HOME\fR is unset). When it does not exist but
-\fI./session.json\fR does, that one is used.
+.I $XDG_DATA_HOME/rune/accounts/<account>/session.json
+The default account login (\fI~/.local/share/rune/accounts/\fR when
+\fBXDG_DATA_HOME\fR is unset). Legacy sessions are migrated on first use.
 .TP
-.I $XDG_DATA_HOME/rune/session.db
-The local message store: chats, decrypted messages, contacts, settings.
+.I $XDG_DATA_HOME/rune/accounts/<account>/session.db
+That account's local message store: chats, decrypted messages, contacts, settings.
 .TP
 .I $XDG_DATA_HOME/rune/ltsm.wasm
 LINE's secure module, which signs every request. It is not distributed with

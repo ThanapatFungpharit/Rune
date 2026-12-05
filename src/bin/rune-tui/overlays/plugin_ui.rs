@@ -229,6 +229,9 @@ impl App {
             ],
             sel: 0,
             error: None,
+            location_request: None,
+            coordinate_edit_revision: 0,
+            geocode: modal::Geocode::default(),
         }));
     }
 
@@ -804,6 +807,9 @@ impl App {
                             .collect(),
                         sel: 0,
                         error: None,
+                        location_request: None,
+                        coordinate_edit_revision: 0,
+                        geocode: modal::Geocode::default(),
                     }));
                 }
                 Effect::InsertText(text) => {
@@ -1247,6 +1253,9 @@ impl App {
             }],
             sel: 0,
             error: None,
+            location_request: None,
+            coordinate_edit_revision: 0,
+            geocode: modal::Geocode::default(),
         }));
     }
 

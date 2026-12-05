@@ -255,6 +255,13 @@ following the reference (which reports these flows live-verified).
   untouched; the stream attaches `Operation::e2ee_error` and still yields the
   sealed original; unparsable operations are yielded as `unparsed` control
   events; decrypted messages are cached by id (1024) so duplicates are cheap.
+- **A failure is temporary**: a message whose key is not available yet (or
+  whose key fetch failed) is stored sealed with the error and looked up again
+  later; `rune-tui` retries the chat's still-sealed/error rows (on the failure,
+  on history, on opening the chat, at start-up, and when a live message opens
+  there) and replaces the error with the decrypted copy. Tampered,
+  unsupported or malformed payloads are attempted once (per start/open) and not
+  retried forever.
 - Not implemented (not in the reference): `E2EEKeyBackupService`,
   resend requests (`NOTIFIED_E2EE_MESSAGE_RESEND_REQ/RESP`, ops 75/76).
 

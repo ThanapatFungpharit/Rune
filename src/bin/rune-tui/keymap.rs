@@ -194,6 +194,7 @@ pub enum Cmd {
     ChatMenu,
     ChatProfile,
     ReadReceipts,
+    CurrentLocation,
     // On the selected chat / message / media.
     Menu,
     Profile,
@@ -263,6 +264,7 @@ impl Cmd {
             Cmd::ChatMenu => "chat-menu",
             Cmd::ChatProfile => "chat-profile",
             Cmd::ReadReceipts => "read-receipts",
+            Cmd::CurrentLocation => "current-location",
             Cmd::Menu => "menu",
             Cmd::Profile => "profile",
             Cmd::NewGroup => "new-group",
@@ -556,6 +558,7 @@ static FORM: &[Binding] = &[
     binding!(Cmd::Confirm, "next field / submit", true; key(Enter)),
     binding!(Cmd::Down, "next field", true; key(Tab), key(Down)),
     binding!(Cmd::Up, "previous field", false; key(BackTab), key(Up)),
+    binding!(Cmd::CurrentLocation, "use current location", true; ctrl('l')),
 ];
 
 static PICK: &[Binding] = &[

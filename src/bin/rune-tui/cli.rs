@@ -3,7 +3,7 @@
 //! Unknown options are refused rather than ignored: a mistyped
 //! `--no-read-receipts` must not quietly send read receipts.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::cells::CellMode;
 
@@ -11,10 +11,11 @@ pub const USAGE: &str = "\
 Usage: rune-tui [OPTIONS] [SESSION]
 
 A terminal chat client for LINE. SESSION is the saved login (default:
-$XDG_DATA_HOME/rune/session.json, else ~/.local/share/rune/session.json;
-Windows: %LOCALAPPDATA%\\rune\\session.json; ./session.json when only that
-one exists); when it does not exist, rune-tui logs in by QR code and writes
-it (mode 0600). It holds your tokens and Letter Sealing keys.
+$XDG_DATA_HOME/rune/accounts/<account>/session.json, else
+~/.local/share/rune/accounts/<account>/session.json; Windows:
+%LOCALAPPDATA%\\rune\\accounts\\<account>\\session.json. A legacy
+./session.json is migrated when first used. Missing accounts can be added
+from Ctrl-x › Accounts.
 
 Options:
   --no-read-receipts  never mark chats as read (others see no read receipt)
@@ -53,6 +54,7 @@ pub struct Options {
     pub plugins: Option<PathBuf>,
     pub no_plugins: bool,
     pub default_keys: bool,
+    pub add_account: bool,
 }
 
 impl Default for Options {
@@ -69,6 +71,7 @@ impl Default for Options {
             plugins: None,
             no_plugins: false,
             default_keys: false,
+            add_account: false,
         }
     }
 }
@@ -147,6 +150,10 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
                 flag(&inline)?;
                 o.default_keys = true;
             }
+            "--internal-add-account" => {
+                flag(&inline)?;
+                o.add_account = true;
+            }
             _ => return Err(format!("unknown option {name} (see --help)")),
         }
     }
@@ -190,6 +197,150 @@ pub fn session_path(given: Option<&str>, data_home: Option<PathBuf>) -> PathBuf 
     }
 }
 
+/// Choose the current account, falling back to the legacy/default session.
+pub fn default_session_path(accounts: Option<&Path>, data_home: Option<PathBuf>) -> std::io::Result<PathBuf> {
+    let Some(accounts) = accounts else {
+        return Ok(session_path(None, data_home));
+    };
+    let available = discover_accounts(accounts)?;
+    Ok(active_account_path(accounts, &available)
+        .or_else(|| available.first().map(|account| account.session.clone()))
+        .unwrap_or_else(|| session_path(None, data_home)))
+}
+
+/// One saved account discovered below the private `accounts` directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Account {
+    pub directory: PathBuf,
+    pub session: PathBuf,
+    pub display_name: String,
+}
+
+/// Encode a display name for use as one path component. The MID suffix keeps
+/// two accounts with the same LINE display name distinct.
+pub fn account_directory_name(display_name: &str, mid: &str) -> String {
+    fn encode(s: &str) -> String {
+        let mut out = String::new();
+        for b in s.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') {
+                out.push(char::from(b));
+            } else {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+        out
+    }
+
+    let mut name = encode(display_name.trim());
+    if name.is_empty() || name == "." || name == ".." {
+        name = "Account".into();
+    }
+    if name.len() > 120 {
+        name.truncate(120);
+        while name.ends_with('%') || name.as_bytes().get(name.len().saturating_sub(2)) == Some(&b'%') {
+            name.pop();
+        }
+    }
+    format!("{name}~{}", encode(mid))
+}
+
+pub fn account_directory(accounts: &Path, display_name: &str, mid: &str) -> PathBuf {
+    accounts.join(account_directory_name(display_name, mid))
+}
+
+/// List only real account directories with a regular session file; symlinks
+/// and unrelated files in the directory are ignored.
+pub fn discover_accounts(accounts: &Path) -> std::io::Result<Vec<Account>> {
+    let mut found = Vec::new();
+    let entries = match std::fs::read_dir(accounts) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(found),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let directory = entry.path();
+        let session = directory.join("session.json");
+        if !std::fs::symlink_metadata(&session).is_ok_and(|m| m.is_file()) {
+            continue;
+        }
+        let encoded = entry.file_name().to_string_lossy().into_owned();
+        let label = encoded.split_once('~').map_or(encoded.as_str(), |(name, _)| name);
+        let display_name: String = decode_component(label)
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect();
+        found.push(Account {
+            directory,
+            session,
+            display_name: if display_name.is_empty() {
+                "Account".into()
+            } else {
+                display_name
+            },
+        });
+    }
+    found.sort_by(|a, b| {
+        a.display_name
+            .to_lowercase()
+            .cmp(&b.display_name.to_lowercase())
+            .then_with(|| a.session.cmp(&b.session))
+    });
+    Ok(found)
+}
+
+fn decode_component(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(a), Some(b)) = (hex(bytes[i + 1]), hex(bytes[i + 2]))
+        {
+            decoded.push(a * 16 + b);
+            i += 3;
+        } else {
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+fn hex(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+pub fn active_account_path(accounts: &Path, available: &[Account]) -> Option<PathBuf> {
+    let active = std::fs::read_to_string(accounts.join("active-account")).ok()?;
+    let active = active.trim();
+    available
+        .iter()
+        .find(|a| a.directory.file_name().is_some_and(|n| n == active))
+        .map(|a| a.session.clone())
+}
+
+pub fn save_active_account(accounts: &Path, session: &Path) -> std::io::Result<()> {
+    let Some(directory) = session.parent() else {
+        return Ok(());
+    };
+    let Some(name) = directory.file_name() else {
+        return Ok(());
+    };
+    let tmp = accounts.join(format!("active-account.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, name.to_string_lossy().as_bytes())?;
+    std::fs::rename(tmp, accounts.join("active-account"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,6 +371,7 @@ mod tests {
         assert_eq!(o.plugins, Some(PathBuf::from("/tmp/plugins")));
         assert!(run(&["--no-plugins"]).unwrap().no_plugins);
         assert!(run(&["--default-keys"]).unwrap().default_keys);
+        assert!(run(&["--internal-add-account"]).unwrap().add_account);
         assert!(!o.read_receipts && !o.graphics && !o.mouse);
         assert_eq!(o.cells, CellMode::Sextant);
         assert_eq!(o.db, Some(PathBuf::from("/tmp/x.db")));
@@ -280,6 +432,56 @@ mod tests {
         std::fs::write(&default, "{}").unwrap();
         assert_eq!(session_path(None, Some(home.clone())), default);
         std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn account_directories_are_safe_unique_and_discoverable() {
+        let root = std::env::temp_dir().join(format!("rune-accounts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        assert_ne!(
+            account_directory_name("../Alice/β", "U123"),
+            account_directory_name("../Alice/β", "U456")
+        );
+        let dir = account_directory(&root, "../Alice/β", "U123");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("session.json"), "{}").unwrap();
+        std::fs::create_dir(root.join("not-an-account")).unwrap();
+        std::fs::create_dir(root.join("ignored~U999")).unwrap();
+        let accounts = discover_accounts(&root).unwrap();
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].display_name, "../Alice/β");
+        save_active_account(&root, &accounts[0].session).unwrap();
+        assert_eq!(
+            active_account_path(&root, &accounts),
+            Some(accounts[0].session.clone())
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn default_session_prefers_accounts_then_falls_back() {
+        let root = std::env::temp_dir().join(format!("rune-session-choice-{}", std::process::id()));
+        let accounts_dir = root.join("data/rune/accounts");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&accounts_dir).unwrap();
+        assert_eq!(
+            default_session_path(Some(&accounts_dir), Some(root.clone())).unwrap(),
+            session_path(None, Some(root.clone()))
+        );
+
+        let account = account_directory(&accounts_dir, "Alice", "U123");
+        std::fs::create_dir_all(&account).unwrap();
+        let account_session = account.join("session.json");
+        std::fs::write(&account_session, "{}").unwrap();
+        let available = discover_accounts(&accounts_dir).unwrap();
+        save_active_account(&accounts_dir, &account_session).unwrap();
+        assert_eq!(
+            default_session_path(Some(&accounts_dir), Some(root.clone())).unwrap(),
+            active_account_path(&accounts_dir, &available).unwrap()
+        );
+
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

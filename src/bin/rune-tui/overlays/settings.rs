@@ -64,6 +64,8 @@ pub struct Prefs {
     pub read_receipts: bool,
     /// Load pictures in chats automatically.
     pub auto_pictures: bool,
+    /// Fill a location's address from OpenStreetMap (sends the coordinates there).
+    pub lookup_addresses: bool,
     pub thumb_size: usize,
     pub theme: theme::ThemeMode,
 }
@@ -77,6 +79,7 @@ impl Default for Prefs {
             notify_focused: false,
             read_receipts: true,
             auto_pictures: true,
+            lookup_addresses: false,
             thumb_size: 2,
             theme: theme::ThemeMode::Auto,
         }
@@ -97,6 +100,7 @@ impl Prefs {
             notify_focused: flag("notify_focused", d.notify_focused),
             read_receipts: flag("read_receipts", d.read_receipts),
             auto_pictures: flag("auto_pictures", d.auto_pictures),
+            lookup_addresses: flag("lookup_addresses", d.lookup_addresses),
             thumb_size: get("thumb_size")
                 .and_then(|v| v.parse().ok())
                 .filter(|&n| n < THUMB_SIZES.len())
@@ -115,6 +119,7 @@ impl Prefs {
             ("notify_focused", self.notify_focused.to_string()),
             ("read_receipts", self.read_receipts.to_string()),
             ("auto_pictures", self.auto_pictures.to_string()),
+            ("lookup_addresses", self.lookup_addresses.to_string()),
             ("thumb_size", self.thumb_size.to_string()),
             ("theme", self.theme.as_str().to_owned()),
         ];
@@ -212,6 +217,7 @@ enum RowAct {
     ProfilePage,
     ReadReceipts,
     AutoPictures,
+    LookupAddresses,
     ThumbSize,
     Theme,
     DisplayName,
@@ -364,6 +370,11 @@ impl App {
                         "Load pictures automatically".into(),
                         on_off(p.auto_pictures),
                         RowAct::AutoPictures,
+                    ),
+                    (
+                        "Look up location addresses (OpenStreetMap)".into(),
+                        on_off(p.lookup_addresses),
+                        RowAct::LookupAddresses,
                     ),
                     (
                         "Picture size".into(),
@@ -647,6 +658,14 @@ impl App {
                 self.receipts_switched();
             }
             RowAct::AutoPictures => self.prefs.auto_pictures ^= true,
+            RowAct::LookupAddresses => {
+                self.prefs.lookup_addresses ^= true;
+                if self.prefs.lookup_addresses {
+                    self.status =
+                        "location coordinates you enter will be sent to OpenStreetMap to find the address"
+                            .into();
+                }
+            }
             RowAct::ThumbSize => {
                 self.thumb_size = (self.thumb_size + 1) % THUMB_SIZES.len();
                 self.prefs.thumb_size = self.thumb_size;
@@ -687,6 +706,9 @@ impl App {
                     }],
                     sel: 0,
                     error: None,
+                    location_request: None,
+                    coordinate_edit_revision: 0,
+                    geocode: modal::Geocode::default(),
                 };
                 return self.open_from_settings(|app| app.modal = Some(Modal::Form(form)));
             }

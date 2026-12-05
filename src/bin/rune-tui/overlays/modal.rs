@@ -131,6 +131,11 @@ pub enum Action {
     ComposeMenu,
     Settings(settings::Tab),
     ToggleReadReceipts,
+    Accounts,
+    SwitchAccount(std::path::PathBuf),
+    AddAccount,
+    ConfirmDeleteAccount(std::path::PathBuf),
+    DeleteAccount(std::path::PathBuf),
     Help,
     Quit,
 }
@@ -154,6 +159,14 @@ fn with_key(label: impl Into<String>, key: &str) -> String {
     }
 }
 
+fn same_path(a: &std::path::Path, b: &std::path::Path) -> bool {
+    a == b
+        || std::fs::canonicalize(a)
+            .ok()
+            .zip(std::fs::canonicalize(b).ok())
+            .is_some_and(|(a, b)| a == b)
+}
+
 /// A question with two labelled buttons. Every confirmation starts on
 /// "Cancel", so a stray `Enter` never does them.
 pub struct Confirm {
@@ -171,6 +184,7 @@ impl Action {
             Action::Leave(_) => "Leave",
             Action::Decline(_) => "Decline",
             Action::DeletePinList(_) => "Delete",
+            Action::DeleteAccount(_) => "Delete",
             Action::ClearCache => "Clear",
             Action::ResetShortcuts => "Reset",
             Action::OpenAnyway(_) => "Open",
@@ -224,6 +238,43 @@ pub struct Form {
     pub fields: Vec<Field>,
     pub sel: usize,
     pub error: Option<String>,
+    pub location_request: Option<LocationRequest>,
+    pub coordinate_edit_revision: u64,
+    /// Address lookups of a location form (see `location::reverse_geocode`).
+    pub geocode: Geocode,
+}
+
+/// A location form's address lookups: at most one in flight, and the address
+/// it last filled in, so a lookup never replaces an address the user typed.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Geocode {
+    pub pending: Option<GeocodeRequest>,
+    pub filled: Option<String>,
+}
+
+/// One address lookup: its id (from `next_geocode_request`) and coordinates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GeocodeRequest {
+    pub id: u64,
+    pub lat: f64,
+    pub lon: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocationRequest {
+    pub id: u64,
+    pub coordinate_edit_revision: u64,
+}
+
+/// A location form's coordinates, when both fields hold valid ones.
+fn location_coordinates(form: &Form) -> Option<(f64, f64)> {
+    let (lat, lon) = (
+        form.value(2).parse::<f64>().ok()?,
+        form.value(3).parse::<f64>().ok()?,
+    );
+    crate::location::Coordinates::new(lat, lon)
+        .ok()
+        .map(|c| (c.latitude, c.longitude))
 }
 
 impl Form {
@@ -245,6 +296,9 @@ impl Form {
                 .collect(),
             sel: 0,
             error: None,
+            location_request: None,
+            coordinate_edit_revision: 0,
+            geocode: Geocode::default(),
         }
     }
     fn value(&self, i: usize) -> &str {
@@ -373,6 +427,7 @@ impl App {
             ],
             vec![
                 ("👤 My profile".to_owned(), Action::Profile(self.me.clone())),
+                ("👥 Accounts…".to_owned(), Action::Accounts),
                 ("📌 Pin lists…".to_owned(), Action::PinLists),
                 (
                     with_key(
@@ -399,6 +454,40 @@ impl App {
             )],
         ];
         self.open_grouped_menu(" ☰ rune ", groups);
+    }
+
+    fn accounts_menu(&mut self) {
+        let Some(root) = self.accounts_dir.clone() else {
+            self.status = "account management requires the rune data directory".into();
+            return;
+        };
+        let accounts = match cli::discover_accounts(&root) {
+            Ok(accounts) => accounts,
+            Err(e) => {
+                self.status = format!("could not list accounts: {e}");
+                return;
+            }
+        };
+        let current = self.session_path.as_deref();
+        let mut switch = Vec::new();
+        let mut manage = vec![("➕ Add account…".to_owned(), Action::AddAccount)];
+        for account in accounts {
+            let active = current.is_some_and(|path| same_path(path, &account.session));
+            switch.push((
+                format!("{} {}", if active { "●" } else { "○" }, account.display_name),
+                Action::SwitchAccount(account.session.clone()),
+            ));
+            if !active {
+                manage.push((
+                    format!("🗑 Remove {}…", account.display_name),
+                    Action::ConfirmDeleteAccount(account.session),
+                ));
+            }
+        }
+        if switch.is_empty() {
+            switch.push(("No saved accounts".to_owned(), Action::Accounts));
+        }
+        self.open_grouped_menu(" 👥 Accounts ", vec![switch, manage]);
     }
 
     /// `m` in the chat list / `Ctrl-g` in a chat: what can be done with it.
@@ -641,7 +730,14 @@ impl App {
             .map(|r| {
                 let on = mine == Some(ReactionKind::Predefined(*r as i64));
                 let label = format!("{} {}{}", r.emoji(), r.label(), tick(on));
-                (label, Action::React(id.into(), Some(*r)))
+                (
+                    label,
+                    if on {
+                        Action::React(id.into(), None)
+                    } else {
+                        Action::React(id.into(), Some(*r))
+                    },
+                )
             })
             .collect();
         let mut mine_listed = matches!(mine, None | Some(ReactionKind::Predefined(_)));
@@ -653,7 +749,14 @@ impl App {
             let on = mine.as_ref() == Some(&kind);
             mine_listed |= on;
             let label = format!("{}{}", self.reaction_label(&kind), tick(on));
-            items.push((label, Action::ReactEmoji(id.into(), pkg, emoji)));
+            items.push((
+                label,
+                if on {
+                    Action::React(id.into(), None)
+                } else {
+                    Action::ReactEmoji(id.into(), pkg, emoji)
+                },
+            ));
         }
         let more = match mine.as_ref().filter(|_| !mine_listed) {
             Some(k) => format!("✨ More LINE emoji…  ✓ {}", self.reaction_label(k)),
@@ -908,6 +1011,81 @@ impl App {
             }
             Action::Settings(tab) => self.open_settings_at(tab),
             Action::ToggleReadReceipts => self.toggle_read_receipts(),
+            Action::Accounts => self.accounts_menu(),
+            Action::SwitchAccount(path) => {
+                if !self
+                    .session_path
+                    .as_deref()
+                    .is_some_and(|current| same_path(current, &path))
+                {
+                    self.next_session = Some(path);
+                    self.quit = true;
+                }
+            }
+            Action::AddAccount => {
+                self.add_account = true;
+                self.quit = true;
+            }
+            Action::ConfirmDeleteAccount(path) => {
+                let Some(root) = self.accounts_dir.as_deref() else {
+                    self.status = "account management requires the rune data directory".into();
+                    return;
+                };
+                let account = match cli::discover_accounts(root) {
+                    Ok(accounts) => accounts.into_iter().find(|a| a.session == path),
+                    Err(e) => {
+                        self.status = format!("could not list accounts: {e}");
+                        return;
+                    }
+                };
+                let Some(account) = account else {
+                    self.status = "that account is no longer available".into();
+                    return;
+                };
+                self.confirm(
+                    format!(
+                        "Remove {}? Its saved login and local messages will be deleted.",
+                        account.display_name
+                    ),
+                    Action::DeleteAccount(path),
+                );
+            }
+            Action::DeleteAccount(path) => {
+                let Some(root) = self.accounts_dir.as_deref() else {
+                    self.status = "account management requires the rune data directory".into();
+                    return;
+                };
+                let Some(directory) = path.parent() else {
+                    self.status = "cannot remove that account".into();
+                    return;
+                };
+                if directory == root
+                    || directory.parent() != Some(root)
+                    || self
+                        .session_path
+                        .as_deref()
+                        .is_some_and(|current| same_path(current, &path))
+                {
+                    self.status = "cannot remove the active or invalid account".into();
+                    return;
+                }
+                let available = match cli::discover_accounts(root) {
+                    Ok(accounts) => accounts,
+                    Err(e) => {
+                        self.status = format!("could not list accounts: {e}");
+                        return;
+                    }
+                };
+                let Some(account) = available.iter().find(|a| a.session == path) else {
+                    self.status = "that account is no longer available".into();
+                    return;
+                };
+                let name = account.display_name.clone();
+                match std::fs::remove_dir_all(directory) {
+                    Ok(()) => self.status = format!("removed account {name}"),
+                    Err(e) => self.status = format!("could not remove account {name}: {e}"),
+                }
+            }
             Action::Help => {
                 let ctx = self.key_context();
                 self.open_help(ctx);
@@ -1254,6 +1432,140 @@ impl App {
         }
     }
 
+    fn request_current_location(&mut self, form: &mut Form) {
+        let request = self.next_location_request;
+        self.next_location_request = self.next_location_request.wrapping_add(1);
+        form.location_request = Some(LocationRequest {
+            id: request,
+            coordinate_edit_revision: form.coordinate_edit_revision,
+        });
+        form.error = None;
+        self.status = "Requesting location permission…".into();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let result = crate::location::current_location().await;
+            let _ = tx.send(AppEvent::CurrentLocation(request, result));
+        });
+    }
+
+    /// Look up the address of the given coordinates for the open location
+    /// form, if the user turned address lookup on (it sends the coordinates
+    /// to OpenStreetMap). One lookup runs at a time; `on_geocoded` starts the
+    /// next if the coordinates changed meanwhile. Returns the request id, or 0
+    /// when none was started.
+    fn request_geocode(&mut self, lat: f64, lon: f64) -> u64 {
+        if !self.prefs.lookup_addresses {
+            return 0;
+        }
+        let Some(Modal::Form(form)) = self.modal.as_mut() else {
+            return 0;
+        };
+        if form.kind != FormKind::Location || form.geocode.pending.is_some() {
+            return 0;
+        }
+        let id = self.next_geocode_request;
+        self.next_geocode_request = self.next_geocode_request.wrapping_add(1);
+        form.geocode.pending = Some(GeocodeRequest { id, lat, lon });
+        #[cfg(not(test))]
+        {
+            let tx = self.tx.clone();
+            tokio::spawn(async move {
+                let address = crate::location::reverse_geocode(lat, lon).await;
+                let _ = tx.send(AppEvent::Geocoded(id, address));
+            });
+        }
+        id
+    }
+
+    /// An address lookup finished. The address goes into the form only while
+    /// the field is empty or still holds the previous lookup's address (never
+    /// over one the user typed); if the coordinates changed meanwhile, their
+    /// own lookup starts.
+    pub(crate) fn on_geocoded(&mut self, request: u64, address: Option<String>) {
+        let Some(Modal::Form(form)) = self.modal.as_mut() else {
+            return;
+        };
+        if form.kind != FormKind::Location {
+            return;
+        }
+        let Some(done) = form.geocode.pending.filter(|p| p.id == request) else {
+            return;
+        };
+        form.geocode.pending = None;
+        if let Some(address) = address {
+            let current = form.value(1);
+            if current.is_empty()
+                || form
+                    .geocode
+                    .filled
+                    .as_deref()
+                    .is_some_and(|f| f.trim() == current)
+            {
+                form.fields[1].value.set(address.clone());
+                form.geocode.filled = Some(address);
+            }
+        }
+        let now = location_coordinates(form);
+        if let Some((lat, lon)) = now.filter(|&(lat, lon)| (lat, lon) != (done.lat, done.lon)) {
+            self.request_geocode(lat, lon);
+        }
+    }
+
+    pub(crate) fn on_current_location(
+        &mut self,
+        request: u64,
+        result: Result<crate::location::Coordinates, crate::location::LocationError>,
+    ) {
+        // Extract coordinates before the borrow so we can geocode after.
+        // Only geocode if the coordinates will actually be applied (not rejected by user edits).
+        let mut geocode_coords: Option<crate::location::Coordinates> = None;
+        let status = {
+            let Some(Modal::Form(form)) = self.modal.as_mut() else {
+                return;
+            };
+            if form.kind != FormKind::Location {
+                return;
+            }
+            let Some(pending) = form.location_request.filter(|pending| pending.id == request) else {
+                return;
+            };
+            form.location_request = None;
+            match result {
+                Ok(location) => {
+                    match crate::location::Coordinates::new(location.latitude, location.longitude) {
+                        Err(error) => {
+                            let message = error.to_string();
+                            form.error = Some(message.clone());
+                            Some(message)
+                        }
+                        Ok(_) if form.coordinate_edit_revision != pending.coordinate_edit_revision => {
+                            Some("Location found; kept your coordinate edits.".into())
+                        }
+                        Ok(coordinates) => {
+                            form.fields[2].value.set(coordinates.latitude.to_string());
+                            form.fields[3].value.set(coordinates.longitude.to_string());
+                            form.error = None;
+                            geocode_coords = Some(coordinates);
+                            Some("Current location added; you can adjust it before sending.".into())
+                        }
+                    }
+                }
+                Err(error) => {
+                    let message = error.to_string();
+                    form.error = Some(message.clone());
+                    Some(message)
+                }
+            }
+        };
+        if let Some(status) = status {
+            self.status = status;
+        }
+        // Trigger reverse geocoding after the borrow is released.
+        if let Some(coords) = geocode_coords {
+            self.request_geocode(coords.latitude, coords.longitude);
+        }
+    }
+
     fn submit_pick(&mut self, pick: Pick) {
         let (client, tx) = (self.client.clone(), self.tx.clone());
         match pick.kind.clone() {
@@ -1406,6 +1718,10 @@ impl App {
                 }
             },
             Modal::Form(mut f) => match cmd {
+                Some(Cmd::CurrentLocation) if f.kind == FormKind::Location => {
+                    self.request_current_location(&mut f);
+                    keep(self, Modal::Form(f));
+                }
                 Some(Cmd::Back) => {
                     self.status = "cancelled".into();
                     if let FormKind::Plugin { plugin, form } = f.kind {
@@ -1432,10 +1748,26 @@ impl App {
                 }
                 Some(Cmd::Confirm) => self.submit_form(f),
                 cmd => {
-                    if f.fields[f.sel].value.edit(cmd, &k) == Edit::Changed {
+                    let changed = f.fields[f.sel].value.edit(cmd, &k) == Edit::Changed;
+                    let mut geocode_lat = 0.0_f64;
+                    let mut geocode_lon = 0.0_f64;
+                    let mut should_geocode = false;
+                    if changed {
                         f.error = None;
+                        if f.kind == FormKind::Location && f.sel >= 2 {
+                            f.coordinate_edit_revision = f.coordinate_edit_revision.wrapping_add(1);
+                            // Look the address up after the borrow.
+                            if let Some((lat, lon)) = location_coordinates(&f) {
+                                geocode_lat = lat;
+                                geocode_lon = lon;
+                                should_geocode = true;
+                            }
+                        }
                     }
                     keep(self, Modal::Form(f));
+                    if should_geocode {
+                        self.request_geocode(geocode_lat, geocode_lon);
+                    }
                 }
             },
             Modal::Pick(mut p) => {
@@ -1507,11 +1839,23 @@ impl App {
 
     /// Pasted text goes to the overlay's text field, if it has one.
     pub fn modal_paste(&mut self, text: &str) {
+        let mut geocode_lat = 0.0_f64;
+        let mut geocode_lon = 0.0_f64;
+        let mut should_geocode = false;
         match self.modal.as_mut() {
             Some(Modal::Form(f)) => {
                 let line = text.trim_end_matches(['\r', '\n']).replace(['\r', '\n'], " ");
                 f.fields[f.sel].value.insert_str(&line);
                 f.error = None;
+                if f.kind == FormKind::Location && f.sel >= 2 {
+                    f.coordinate_edit_revision = f.coordinate_edit_revision.wrapping_add(1);
+                    // Look the address up after the borrow.
+                    if let Some((lat, lon)) = location_coordinates(f) {
+                        geocode_lat = lat;
+                        geocode_lon = lon;
+                        should_geocode = true;
+                    }
+                }
             }
             Some(Modal::Pick(p)) => {
                 p.filter.insert_str(text.trim());
@@ -1528,6 +1872,9 @@ impl App {
                 }
             }
             _ => {}
+        }
+        if should_geocode {
+            self.request_geocode(geocode_lat, geocode_lon);
         }
     }
 
@@ -1850,6 +2197,7 @@ impl App {
                 let r = popup(area, 72, h);
                 let inner = self.modal_frame(f, r, &form.title, &hint);
                 let mut y = inner.y;
+
                 for (i, field) in form.fields.iter().enumerate() {
                     if y + 2 > inner.y + inner.height {
                         break;

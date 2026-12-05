@@ -48,9 +48,14 @@ is needed for aws-lc-sys/SQLite, e.g. `zig cc`; set `AWS_LC_SYS_NO_JITTER_ENTROP
 
 `packaging/rune-tui.1` is the man page: a test (`cli::tests::man_page_lists_every_option`) fails when
 an option in `cli::USAGE` is missing from it. The default session is `cli::session_path`:
-`rune::dirs::data()/session.json` (`src/dirs.rs` is the one place that knows per-platform folders —
+`rune::dirs::data()/accounts/<serialized-display-name>/session.json`, paired with
+`session.db`; `cli::session_path` is only the legacy bootstrap path used when no
+account exists. `src/dirs.rs` is the one place that knows per-platform folders —
 XDG on Unix, `%LOCALAPPDATA%`/`%APPDATA%` on Windows, an absolute `XDG_*` wins everywhere; never read
-`HOME` elsewhere) (the dir is created 0700 at every start, before the `ltsm.wasm` check), falling back to `./session.json` while only that exists.
+`HOME` elsewhere). The data and `accounts` directories are created 0700 at every
+start, before the `ltsm.wasm` check. Existing `session.json` files are migrated
+into account directories on first use; the active account is remembered under
+`accounts/active-account`.
 
 Opt-in (`#[ignore]`) tests need a real logged-in `session.json` (never committed)
 because `ltsm.wasm` rejects made-up mids — real-format mids are MAC-protected:
@@ -163,7 +168,14 @@ pin methods act on the bound account's active list; pins are ordered per list.
 Account profiles and pin lists are separate concepts.
 `apply(op)` folds an operation in and advances
 the stream position (never backwards) in one transaction: internal `*_in(&Connection, …)` helpers
-let it combine the per-table writes. Writes are idempotent by message id. Store calls block (SQLite, one shared connection): code inside a tokio task goes through
+let it combine the per-table writes. The chat-list preview (`chats.preview`) is derived from the
+newest stored message (`newest_messages`) at start-up, after the server's chat list is merged and when
+a chat's history lands, unless the chat points at a newer message the store does not hold: previews
+describe history already here (decrypted, current wording) rather than whatever an earlier run left.
+Writes are idempotent by message id, and a
+sealed re-fetch never overwrites an already decrypted copy (`keep_decrypted`, which keeps
+the fresh copy's reactions); `undecrypted_messages`/`undecrypted_chats` find rows still
+sealed or carrying an `e2ee_error` for the TUI's decryption retries. Store calls block (SQLite, one shared connection): code inside a tokio task goes through
 `Store::run` (the blocking pool), as session file I/O there goes through `Session::{load,save}_async`. File-backed stores run
 with `secure_delete`; `clear` and an account switch checkpoint the WAL so deleted messages leave
 no copy.
@@ -184,7 +196,13 @@ all network work runs in spawned tasks that post results back. A failed load pos
 `AppEvent::Failed(Job, …)` (or the view's own `Load::Failed` calls `retry_later`);
 `retry.rs` backs each `Job` off exponentially on its own schedule (capped at 5 min,
 10 min for per-item jobs, never given up) and `App::run_retries` restarts due ones; one
-job's success or failure never reschedules another. Writes of user data to the store go through `App::saved`, which
+job's success or failure never reschedules another. A sealed or failed message is temporary
+state: `Job::Decrypt(chat)` re-tries the chat's stored sealed/`e2ee_error` rows, and
+`AppEvent::Decrypted` writes the plain copies back and replaces their rows in place (never
+duplicating them or leaving a `🔒` error behind). Retries are queued on a failed live message,
+when history brings sealed rows, when a chat is opened, at start-up for every stored chat, and
+hurried when a live message opens there; permanent failures (tampered/unsupported)
+stop the pass. Writes of user data to the store go through `App::saved`, which
 puts a failure on the status line (cache writes stay best effort). A status message clears on
 the next key, click or paste once it has been drawn for 8 s (30 s if `status_is_error`):
 `App::expire_status`, never on a timer, so nothing goes while the user is away. `cli.rs` parses the

@@ -1404,6 +1404,41 @@ impl Store {
         Self::decode(rows)
     }
 
+    /// Stored messages of `chat` that still need a decryption key, newest
+    /// first, at most `limit`: payloads that are still sealed (their chunks are
+    /// there) or that carry an `e2ee_error`. Unsent messages are left out.
+    pub fn undecrypted_messages(&self, chat: &str, limit: usize) -> Result<Vec<StoredMessage>> {
+        let rows = self.with(|c| {
+            let mut st = c.prepare(
+                "SELECT json, e2ee_error, unsent FROM messages
+                 WHERE chat = ?1 AND unsent = 0
+                   AND (e2ee_error IS NOT NULL
+                        OR json_extract(json, '$.chunks[2]') IS NOT NULL)
+                 ORDER BY time DESC, id_num DESC LIMIT ?2",
+            )?;
+            let rows: rusqlite::Result<Vec<_>> = st
+                .query_map(params![chat, limit as i64], Self::message_from_row)?
+                .collect();
+            rows
+        })?;
+        Self::decode(rows)
+    }
+
+    /// Chats in the list with stored messages that still need a decryption
+    /// key (see [`Store::undecrypted_messages`]).
+    pub fn undecrypted_chats(&self) -> Result<Vec<String>> {
+        self.with(|c| {
+            let mut st = c.prepare(
+                "SELECT DISTINCT m.chat FROM messages m JOIN chats c ON c.mid = m.chat
+                 WHERE m.unsent = 0
+                   AND (m.e2ee_error IS NOT NULL
+                        OR json_extract(m.json, '$.chunks[2]') IS NOT NULL)",
+            )?;
+            let rows: rusqlite::Result<Vec<String>> = st.query_map([], |r| r.get(0))?.collect();
+            rows
+        })
+    }
+
     /// The text messages of `chat` whose text contains `query` (trimmed;
     /// letters compared without case, as `str::to_lowercase` folds them),
     /// newest first, at most `limit`. Unsent and undecryptable ones are left
@@ -1468,6 +1503,30 @@ impl Store {
             .optional()
         })?;
         Ok(Self::decode(row.into_iter().collect())?.pop())
+    }
+
+    /// The newest stored message of every chat, by chat mid (chats with no
+    /// stored messages are absent).
+    pub fn newest_messages(&self) -> Result<HashMap<String, StoredMessage>> {
+        let rows: Vec<(String, String, Option<String>, bool)> = self.with(|c| {
+            let mut st = c.prepare(
+                "SELECT chat, json, e2ee_error, unsent FROM (
+                     SELECT chat, json, e2ee_error, unsent,
+                            ROW_NUMBER() OVER (PARTITION BY chat ORDER BY time DESC, id_num DESC) AS n
+                     FROM messages
+                 ) WHERE n = 1",
+            )?;
+            let mut rows = Vec::new();
+            for row in st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))? {
+                rows.push(row?);
+            }
+            Ok(rows)
+        })?;
+        let (chats, messages): (Vec<String>, Vec<_>) = rows
+            .into_iter()
+            .map(|(chat, json, e2ee_error, unsent)| (chat, (json, e2ee_error, unsent)))
+            .unzip();
+        Ok(chats.into_iter().zip(Self::decode(messages)?).collect())
     }
 
     pub fn message(&self, id: &str) -> Result<Option<StoredMessage>> {
@@ -2475,6 +2534,33 @@ mod tests {
     }
 
     #[test]
+    fn newest_messages_picks_one_per_chat() {
+        let s = Store::open_in_memory().unwrap();
+        let msgs = [
+            msg("101", "Ua", "Ume", 1000, "old"),
+            msg("103", "Ua", "Ume", 3000, "new"),
+            msg("102", "Ua", "Ume", 2000, "middle"),
+            msg("201", "Ua", "Cg", 500, "group"),
+        ];
+        s.put_messages("Ua", &msgs[..3], None).unwrap();
+        s.put_messages("Cg", &msgs[3..], None).unwrap();
+        let newest = s.newest_messages().unwrap();
+        assert_eq!(newest.len(), 2);
+        assert_eq!(newest["Ua"].message.text.as_deref(), Some("new"));
+        assert_eq!(newest["Cg"].message.id, "201");
+        // Same time: the higher id wins, as `newest_message` orders them.
+        s.put_message("Ub", &msg("301", "Ub", "Ume", 4000, "first"), None)
+            .unwrap();
+        s.put_message("Ub", &msg("302", "Ub", "Ume", 4000, "second"), None)
+            .unwrap();
+        assert_eq!(
+            s.newest_messages().unwrap()["Ub"].message.text.as_deref(),
+            Some("second")
+        );
+        assert_eq!(s.newest_message("Ub").unwrap().unwrap().message.id, "302");
+    }
+
+    #[test]
     fn apply_tracks_unread_reads_reactions_and_unsend() {
         let s = Store::open_in_memory().unwrap();
         let me = "Ume";
@@ -2660,6 +2746,52 @@ mod tests {
             (sm.message.text.as_deref(), sm.e2ee_error),
             (Some("secret"), None)
         );
+    }
+
+    #[test]
+    fn only_sealed_or_failed_messages_need_decryption() {
+        let s = Store::open_in_memory().unwrap();
+        s.upsert_chat(&ChatRow {
+            mid: "Ua".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let plain = msg("710", "Ua", "Ume", 1_000, "readable");
+        let mut sealed = msg("711", "Ua", "Ume", 1_001, "");
+        sealed.text = None;
+        sealed.chunks = Some(vec!["AAAA".into(); 5]);
+        let mut failed = sealed.clone();
+        failed.id = "712".into();
+        let mut unsent = sealed.clone();
+        unsent.id = "713".into();
+        s.put_message("Ua", &plain, None).unwrap();
+        s.put_message("Ua", &sealed, None).unwrap();
+        s.put_message("Ua", &failed, Some("PeerKeyUnavailable")).unwrap();
+        s.put_message("Ua", &unsent, None).unwrap();
+        s.mark_unsent("713").unwrap();
+        let ids: Vec<String> = s
+            .undecrypted_messages("Ua", 10)
+            .unwrap()
+            .iter()
+            .map(|m| m.message.id.clone())
+            .collect();
+        assert_eq!(ids, ["712", "711"]);
+        assert_eq!(s.undecrypted_chats().unwrap(), ["Ua"]);
+        // Decrypting one takes it (and its error) out of the set.
+        s.put_message("Ua", &msg("712", "Ua", "Ume", 1_001, "opened"), None)
+            .unwrap();
+        let ids: Vec<String> = s
+            .undecrypted_messages("Ua", 10)
+            .unwrap()
+            .iter()
+            .map(|m| m.message.id.clone())
+            .collect();
+        assert_eq!(ids, ["711"]);
+        assert_eq!(s.undecrypted_chats().unwrap(), ["Ua"]);
+        // Once nothing waits, neither does its chat.
+        s.put_message("Ua", &msg("711", "Ua", "Ume", 1_001, "opened too"), None)
+            .unwrap();
+        assert!(s.undecrypted_chats().unwrap().is_empty());
     }
 
     #[test]
