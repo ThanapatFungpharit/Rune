@@ -1,7 +1,9 @@
 # Checks every push to main and every pull request: formatting, clippy (zero
 # warnings, as CLAUDE.md asks) and the tests of rune and of the crates its
 # commands do not build (plugin-sdk, plugins/snippets, the vendored crossterm
-# patch). The #[ignore]d tests need a real LINE session and are never run here.
+# patch). The #[ignore]d tests need a real LINE session and are never run here,
+# except the ones that use the system keychain (`system_keychain`), which run on
+# each system against its own store (Secret Service via gnome-keyring on Linux).
 #
 # A few of rune's tests run LINE's ltsm.wasm (signing vectors, Letter Sealing,
 # QR login: the `ltsm-tests` feature), which is never committed; the rest sign
@@ -157,6 +159,23 @@ jobs:
         run: |
           echo "::warning::the tests that need LINE's ltsm.wasm (3.7.2) were not run: CI could not get it (see the step above)"
           cargo test --locked --features tui --no-fail-fast
+
+      # Sealed sessions keep their key in the system keychain: check the real
+      # one on each system (macOS Keychain, Windows Credential Manager, and on
+      # Linux a Secret Service from gnome-keyring in a private D-Bus session).
+      - name: System keychain (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends gnome-keyring dbus
+          dbus-run-session -- sh -c '
+            printf "ci-keyring" | gnome-keyring-daemon --unlock --components=secrets >/dev/null
+            cargo test --locked --features tui --lib -- --ignored system_keychain
+          '
+
+      - name: System keychain
+        if: runner.os != 'Linux'
+        run: cargo test --locked --features tui --lib -- --ignored system_keychain
 
   crates:
     name: plugin-sdk, snippets, crossterm patch

@@ -21,16 +21,23 @@
 use qrcode::QrCode;
 use qrcode::render::unicode::Dense1x2;
 use rune::models::op_type;
-use rune::{Client, Config, QrLoginEvent, QrLoginOptions, Session};
+use rune::{Client, Config, Protection, QrLoginEvent, QrLoginOptions, Session};
 
 fn session_path() -> String {
     std::env::var("RUNE_SESSION").unwrap_or_else(|_| "session.json".into())
 }
 
 async fn load() -> Result<(Client, Session), Box<dyn std::error::Error>> {
-    let s = Session::load_async(session_path())
+    let (s, protection) = Session::load_with_protection_async(session_path())
         .await
         .map_err(|e| format!("{e} (run `login` first)"))?;
+    // Written by an older version (plain JSON): seal it now, where there is a keychain.
+    if !protection.is_sealed() && s.save_async(session_path()).await?.is_sealed() {
+        eprintln!(
+            "{}: sealed; its key is now in the system keychain",
+            session_path()
+        );
+    }
     let client = s.clone().into_client(Config::default())?;
     // Persist refreshed tokens automatically.
     let mut rx = client.subscribe_tokens();
@@ -94,14 +101,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(e) = &res.e2ee_error {
                 eprintln!("note: no Letter Sealing keys captured: {e}");
             }
-            Session {
+            let protection = Session {
                 tokens: client.tokens(),
                 e2ee_keys: res.e2ee_keys,
             }
             .save_async(session_path())
             .await?;
+            let kept = match protection {
+                Protection::Sealed => "sealed, key in the system keychain".to_owned(),
+                Protection::Plain { why } => format!(
+                    "plain, owner-only{}",
+                    why.map(|w| format!(": {w}")).unwrap_or_default()
+                ),
+            };
             println!(
-                "logged in as {} — session saved to {}",
+                "logged in as {} — session saved to {} ({kept})",
                 res.mid.unwrap_or_default(),
                 session_path()
             );

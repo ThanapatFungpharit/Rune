@@ -65,6 +65,10 @@ Show the version.
 The default \fISESSION\fR (\fI~/.local/share/rune/\fR when
 \fBXDG_DATA_HOME\fR is unset). When it does not exist but
 \fI./session.json\fR does, that one is used.
+It is encrypted, with its key in the system keychain (the macOS Keychain,
+Windows Credential Manager, or the Secret Service on Linux, service
+\fBrune\fR); where there is none it is plain JSON readable only by you.
+A plain file from an older version is encrypted at the next start.
 .TP
 .I $XDG_DATA_HOME/rune/session.db
 The local message store: chats, decrypted messages, contacts, settings.
@@ -96,6 +100,11 @@ cache is \fI%LOCALAPPDATA%\\rune\\cache\fR, \fIkeys.json\fR is in
 .TP
 .B RUNE_LTSM
 Path of \fIltsm.wasm\fR; when set, nowhere else is searched.
+.TP
+.B RUNE_NO_KEYCHAIN
+When set (and not \fB0\fR), the system keychain is not used: a new session
+is saved as plain JSON readable only by you. A session that is already
+encrypted cannot be opened then.
 .TP
 .B RUST_LOG
 Log level for \fB\-\-log\fR, for example \fBrune=debug\fR.

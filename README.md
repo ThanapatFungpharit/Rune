@@ -39,7 +39,7 @@ browser. Its output matches the reference implementation byte for byte (see
 | QR login (incl. PIN step), certificate reuse                                                                                                                                                                                                | ✅ live-tested                                                                                                                                                                                                                        |
 | Token refresh (code 119 / 401, retry policy, 10201 kickout)                                                                                                                                                                                 | ✅ refresh endpoint live-tested; 119/10201 paths mock-tested                                                                                                                                                                          |
 | Timed token refresh (`spawn_token_refresher`: renews before `durationUntilRefreshInSec` runs out, wall-clock aware)                                                                                                                         | ✅ unit + mock-tested; the TUI runs it                                                                                                                                                                                                |
-| Session save/restore (tokens + E2EE key blobs)                                                                                                                                                                                              | ✅                                                                                                                                                                                                                                    |
+| Session save/restore (tokens + E2EE key blobs), sealed with AES-256-GCM under a key in the system keychain (macOS Keychain, Windows Credential Manager, Secret Service); plain owner-only file where there is none; older plain files sealed at the next start | ✅ save/restore live; sealing unit-tested, and the real keychain round trip runs in CI on Linux (gnome-keyring), macOS and Windows; not yet run against a live login |
 | Profile, contacts, friends, block/unblock                                                                                                                                                                                                   | ✅ profile + contact list live; the rest shapes from reference                                                                                                                                                                        |
 | Chat list paging, including inactive (hidden or old) chats (`message_boxes_page`); TUI loads more when the last chat is selected                                                                                                            | ✅ page shapes and cursor checked live (read-only); TUI paging unit-tested, not yet clicked through live                                                                                                                              |
 | Group chats: list, create, invite, kick, leave, rename, mute (`create_group`, `rename_chat`, `set_chat_muted`); TUI menus                                                                                                                   | ✅ listing + mute state live; create/invite/leave/rename/mute calls mock-tested only                                                                                                                                                  |
@@ -183,7 +183,7 @@ updating or uninstalling:
 
 | Path                                   | What                                                    |
 |----------------------------------------|---------------------------------------------------------|
-| `~/.local/share/rune/session.json`     | your login: tokens and Letter Sealing keys (`0600`)    |
+| `~/.local/share/rune/session.json`     | your login: tokens and Letter Sealing keys, encrypted (key in the system keychain; `0600`) |
 | `~/.local/share/rune/session.db`       | decrypted messages, contacts, settings (`0600`)        |
 | `~/.local/share/rune/plugins/`         | plugins                                                 |
 | `~/.config/rune/keys.json`             | your keyboard shortcuts                                 |
@@ -198,8 +198,9 @@ setups from before rune could be installed keep their login.
 On Windows the same files live in `%LOCALAPPDATA%\rune\` (session, store,
 `plugins\`, `ltsm.wasm`), `%LOCALAPPDATA%\rune\cache\view\` and
 `%APPDATA%\rune\keys.json`; downloads go to `%USERPROFILE%\Downloads\rune`.
-Windows has no `0600`: the session and store are protected by your profile
-folder's permissions (you, SYSTEM and administrators), so keep them there.
+Windows has no `0600`: the session's key is in Credential Manager, and the
+session file and the store are protected by your profile folder's permissions
+(you, SYSTEM and administrators), so keep them there.
 
 ## Usage
 
@@ -611,9 +612,22 @@ and `Tokens`' `Debug` output is redacted.
 ## Security notes
 
 - `session.json` holds the access and refresh tokens, the device certificate
-  and your Letter Sealing **private keys**. `Session::save` writes it with mode
-  `0600`. Never commit it (it is in `.gitignore`).
-- The TUI's `session.db` (next to the session) holds your messages decrypted (mode `0600`).
+  and your Letter Sealing **private keys**. `Session::save` encrypts it
+  (AES-256-GCM) with a random key kept in the system keychain: the macOS
+  Keychain, Windows Credential Manager, or the Secret Service (GNOME Keyring,
+  KWallet) on Linux, under the service name `rune`. A copy of the file alone
+  (a backup, a synced folder) gives nothing away. Where there is no keychain
+  (headless machines, or `RUNE_NO_KEYCHAIN=1`) it is written as plain JSON
+  instead; `Session::save` returns `Protection::Plain` with the reason, and the
+  TUI says so once. It is always written with mode `0600`. Files from older
+  versions (plain JSON) are read as before and sealed at the next start, with
+  no new login. On macOS a rebuilt or updated (unsigned) `rune-tui` may ask
+  once to use its key. Deleting the file leaves its key in the keychain;
+  `Session::delete` removes both. Never commit it (it is in `.gitignore`).
+- The TUI's `session.db` (next to the session) holds your messages decrypted (mode `0600`):
+  it is **not** encrypted. At start the TUI takes other users' access away
+  from the session, the store and its `-wal`/`-shm` files when they have any,
+  and says so.
   Deleted rows are overwritten (`secure_delete`), and `~/.cache/rune/view/`
   (copies of media you opened, folder `0700`) is pruned at start-up. Media
   you save goes to `~/Downloads/rune/` with your usual file permissions.

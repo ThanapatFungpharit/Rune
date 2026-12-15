@@ -139,13 +139,14 @@ use picture::{Layer, Picture};
 use profile::{ProfileAction, ProfileData, ProfileLoaded};
 use receipts::Receipts;
 use retry::{Job, RetryQueue};
+use rune::keychain::{Keychain as _, SystemKeychain};
 use rune::models::{Operation, content_type as ct, op_type};
 use rune::ops::message_id_cmp;
 use rune::store::{ChatRow, UserRow};
 use rune::{
     Chat, Client, Config, Contact, MediaUpload, Message, MessageReaction, MidType, OpEvent, OutgoingMessage,
-    PictureSize, Profile, QrLoginEvent, QrLoginOptions, ReactionKind, Session, StickerImage, StickerPackage,
-    Store,
+    PictureSize, Profile, Protection, QrLoginEvent, QrLoginOptions, ReactionKind, Session, StickerImage,
+    StickerPackage, Store,
 };
 use settings::{NotifyMode, Prefs};
 use tokio::sync::mpsc;
@@ -7214,7 +7215,7 @@ impl App {
 
 // -- startup ------------------------------------------------------------------------------
 
-async fn login(path: &str) -> Result<Session, Box<dyn std::error::Error>> {
+async fn login(path: &str) -> Result<(Session, Protection), Box<dyn std::error::Error>> {
     println!("No session at {path}; logging in by QR code.");
     let client = Client::new(Config::default())?;
     let res = client
@@ -7232,8 +7233,8 @@ async fn login(path: &str) -> Result<Session, Box<dyn std::error::Error>> {
         tokens: client.tokens(),
         e2ee_keys: res.e2ee_keys,
     };
-    s.save_async(path).await?;
-    Ok(s)
+    let protection = s.save_async(path).await?;
+    Ok((s, protection))
 }
 
 /// The full-screen page shown when `ltsm.wasm` is missing: what is wrong and how
@@ -7288,11 +7289,12 @@ fn show_missing_wasm(problem: &rune::ltsm::WasmProblem) {
     eprintln!("{help}");
 }
 
-/// The saved session at `path`, or `None` when there is none yet (log in).
-/// An unreadable or damaged file is an error, never replaced by a new login:
-/// it holds the device certificate and the Letter Sealing keys.
-async fn read_session(path: &str) -> Result<Option<Session>, String> {
-    match Session::load_async(path).await {
+/// The saved session at `path` and how it is kept, or `None` when there is
+/// none yet (log in). An unreadable or damaged file, or a sealed one whose key
+/// the keychain does not give, is an error, never replaced by a new login: it
+/// holds the device certificate and the Letter Sealing keys.
+async fn read_session(path: &str) -> Result<Option<(Session, Protection)>, String> {
+    match Session::load_with_protection_async(path).await {
         Ok(s) => Ok(Some(s)),
         Err(rune::Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!(
@@ -7300,6 +7302,91 @@ async fn read_session(path: &str) -> Result<Option<Session>, String> {
              Fix it, or move it away to log in again by QR code."
         )),
     }
+}
+
+/// Seal a session that was read as plain JSON (as rune wrote it before it
+/// used the keychain), so its secrets leave the file. Where there is no
+/// keychain it stays plain; a failed save leaves it as it was. Returns how
+/// the session is kept now and whether this call sealed it.
+async fn seal_plain_session(session: &Session, path: &str, protection: Protection) -> (Protection, bool) {
+    if protection.is_sealed() {
+        return (protection, false);
+    }
+    match session.save_async(path).await {
+        Ok(Protection::Sealed) => {
+            tracing::info!("sealed the session in {path}; its key is in the system keychain");
+            (Protection::Sealed, true)
+        }
+        Ok(plain) => {
+            if let Protection::Plain { why: Some(why) } = &plain {
+                tracing::warn!("the session in {path} stays a plain file: {why}");
+            }
+            (plain, false)
+        }
+        Err(e) => {
+            tracing::warn!("sealing the session in {path} failed: {e}");
+            (protection, false)
+        }
+    }
+}
+
+/// Store key: how the session was kept at the last start ("sealed"/"plain").
+const SESSION_PROTECTION_KEY: &str = "cache.session-protection";
+
+/// A status-line note on how the session is kept: once when start-up sealed
+/// it, and when it is a plain file (no keychain) where it was not before.
+fn session_protection_notice(
+    protection: &Protection,
+    sealed_now: bool,
+    path: &str,
+    store: &Store,
+) -> Option<String> {
+    let state = if protection.is_sealed() { "sealed" } else { "plain" };
+    let before = store.get(SESSION_PROTECTION_KEY).ok().flatten();
+    let _ = store.set(SESSION_PROTECTION_KEY, state);
+    if sealed_now {
+        return Some(format!(
+            "Your login is now encrypted, with its key in {}",
+            SystemKeychain.describe()
+        ));
+    }
+    (!protection.is_sealed() && before.as_deref() != Some("plain"))
+        .then(|| format!("No system keychain: your login stays in {path}, readable only by you"))
+}
+
+/// SQLite's `-wal`/`-shm` file beside a database.
+fn sqlite_companion(db: &std::path::Path, suffix: &str) -> PathBuf {
+    let mut name = db.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// Take other users' access away from files that hold secrets (the session,
+/// the message store), as files made by hand or copied may have it. Returns
+/// a note for each file it changed or could not change.
+fn make_secret_files_private(paths: &[PathBuf]) -> Vec<String> {
+    let mut notes = Vec::new();
+    for path in paths {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        match rune::private_files::make_owner_only(path) {
+            Ok(Some(mode)) => {
+                tracing::warn!(
+                    "{} was readable by other users (mode {mode:o}); made it private",
+                    path.display()
+                );
+                notes.push(format!("{name} was readable by other users; it is private now"));
+            }
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!("cannot make {} private: {e}", path.display());
+                notes.push(format!("{name} may be readable by other users: {e}"));
+            }
+        }
+    }
+    notes
 }
 
 async fn run(
@@ -7554,7 +7641,7 @@ async fn start() -> Result<(), Box<dyn std::error::Error>> {
     }
     let session_path = cli::session_path(opts.session.as_deref(), cli::data_home());
     let path = session_path.to_string_lossy().into_owned();
-    let session = match read_session(&path).await? {
+    let (session, protection) = match read_session(&path).await? {
         Some(s) => s,
         None => {
             // A login is written to the data directory unless a path was given.
@@ -7564,6 +7651,7 @@ async fn start() -> Result<(), Box<dyn std::error::Error>> {
             login(&path).await?
         }
     };
+    let (protection, sealed_now) = seal_plain_session(&session, &path, protection).await;
     let client = session.into_client(Config::default())?;
     let (tx, rx) = mpsc::unbounded_channel();
     spawn_signal_watch(tx.clone());
@@ -7586,6 +7674,8 @@ async fn start() -> Result<(), Box<dyn std::error::Error>> {
         None => client.profile().await?.mid,
     };
 
+    // What start-up did to protect the files holding secrets, for the status line.
+    let mut secret_notes = Vec::new();
     // The local store: next to the session unless told otherwise.
     let store = if opts.no_store {
         Store::open_in_memory()?
@@ -7594,6 +7684,12 @@ async fn start() -> Result<(), Box<dyn std::error::Error>> {
             .db
             .clone()
             .unwrap_or_else(|| std::path::Path::new(&path).with_extension("db"));
+        secret_notes.extend(make_secret_files_private(&[
+            std::path::PathBuf::from(&path),
+            db.clone(),
+            sqlite_companion(&db, "-wal"),
+            sqlite_companion(&db, "-shm"),
+        ]));
         Store::open(&db).map_err(|e| format!("cannot open the message store {}: {e}", db.display()))?
     };
     if store.bind_account(&me)? {
@@ -7694,6 +7790,15 @@ async fn start() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         format!("{} chats · syncing…", app.chats.len())
     };
+    secret_notes.extend(session_protection_notice(
+        &protection,
+        sealed_now,
+        &path,
+        &app.store,
+    ));
+    if !secret_notes.is_empty() {
+        app.status = secret_notes.join(" · ");
+    }
     let result = run(terminal, app, rx).await;
     disable_terminal_modes(keyboard_enhancement, mouse);
     ratatui::restore();
@@ -10796,6 +10901,50 @@ mod tests {
         assert_eq!(chat(&a).last_seen.as_deref(), Some("901"));
     }
 
+    #[test]
+    fn the_status_line_tells_when_the_login_is_sealed_or_left_plain() {
+        let store = Store::open_in_memory().unwrap();
+        let plain = Protection::Plain { why: None };
+        let notice = session_protection_notice(&plain, false, "s.json", &store).unwrap();
+        assert!(
+            notice.contains("No system keychain") && notice.contains("s.json"),
+            "{notice}"
+        );
+        assert_eq!(
+            session_protection_notice(&plain, false, "s.json", &store),
+            None,
+            "said once"
+        );
+        let sealed = session_protection_notice(&Protection::Sealed, true, "s.json", &store).unwrap();
+        assert!(sealed.contains("now encrypted"), "{sealed}");
+        assert_eq!(
+            session_protection_notice(&Protection::Sealed, false, "s.json", &store),
+            None
+        );
+        // Back to a plain file (the keychain went away): said again.
+        assert!(session_protection_notice(&plain, false, "s.json", &store).is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secret_files_others_can_read_are_made_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("rune-secret-files-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("session.db");
+        std::fs::write(&db, b"").unwrap();
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let notes = make_secret_files_private(&[db.clone(), sqlite_companion(&db, "-wal")]);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].starts_with("session.db was readable"), "{notes:?}");
+        assert_eq!(
+            std::fs::metadata(&db).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(make_secret_files_private(&[db]).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[tokio::test]
     async fn only_a_missing_session_leads_to_a_new_login() {
         let dir = std::env::temp_dir().join(format!("rune-session-read-{}", std::process::id()));
@@ -10807,7 +10956,9 @@ mod tests {
         let err = read_session(p).await.unwrap_err();
         assert!(err.contains("cannot read the session"), "{err}");
         assert_eq!(std::fs::read(&path).unwrap(), b"{ truncated", "left as it was");
-        Session::default().save(&path).unwrap();
+        // Written plain: the test leaves the system keychain alone.
+        let no_keychain = rune::SessionKeys::new(rune::keychain::NoKeychain);
+        Session::default().save_with(&path, &no_keychain).unwrap();
         assert!(read_session(p).await.unwrap().is_some());
         std::fs::remove_dir_all(&dir).unwrap();
     }

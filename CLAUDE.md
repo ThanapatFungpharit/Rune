@@ -181,6 +181,21 @@ let it combine the per-table writes. Writes are idempotent by message id. Store 
 with `secure_delete`; `clear` and an account switch checkpoint the WAL so deleted messages leave
 no copy.
 
+**Sealed sessions (`src/session.rs`, `src/keychain.rs`, `src/private_files.rs`).** `Session::save`
+writes `{"format":"rune-sealed-session","version":1,"keychainEntry","nonce","ciphertext"}`: the session JSON
+under AES-256-GCM (AAD binds the entry name) with a random 32-byte key filed in the system keychain
+(`keyring` 4, service `rune`, account `session-key-<hex>`); `Session::load` reads that or the old plain
+JSON. `SessionKeys` remembers keys once used (a later save never needs the keychain, and a sealed file is
+never rewritten plain); one save at a time so concurrent first saves share one key. No keychain
+(`KeychainError::Unavailable`: no store, no D-Bus/Secret Service, `RUNE_NO_KEYCHAIN`) → plain 0600 file and
+`Protection::Plain { why }`; a locked/refusing keychain is `Failed`, never a reason to write plain over a
+sealed file. A sealed file whose key is missing is `Error::Keychain`, never NotFound (that would log in
+again). Tests never touch the system keychain: they use `SessionKeys::new(MemoryKeychain/NoKeychain)`;
+the `#[ignore]`d `system_keychain` tests use the real one (CI runs them on all three systems, Linux under
+`dbus-run-session` with gnome-keyring). The TUI seals a plain session at start (`seal_plain_session`), makes
+the session/store/-wal/-shm owner-only (`make_secret_files_private`) and says once how the session is kept
+(`cache.session-protection`). `session.db` is not encrypted.
+
 **Timed refresh.** `Client::run_token_refresher` sleeps in ≤60 s slices
 against the wall clock until shortly before the token's refresh time, and
 restarts its wait whenever `subscribe_tokens` fires.
@@ -349,7 +364,7 @@ cargo workspace; its prebuilt `snippets.wasm` is checked in for the host tests.
 
 - Own git repo (`origin` = public GitHub `ThanapatFungpharit/Rune`); commit or push only when asked.
   `ltsm.wasm` must never enter history (it was purged with `git filter-repo`).
-- `session.json` holds tokens and private keys (written 0600, gitignored);
+- `session.json` holds tokens and private keys (sealed with a keychain key where there is one, written 0600, gitignored);
   the TUI's `session.db` holds decrypted messages (0600, gitignored).
 - The live service is the source of truth: the reference was wrong in places (e.g. `getE2EEPublicKey(mid, 1, 0)` is
   rejected; documented in PROTOCOL.md).
