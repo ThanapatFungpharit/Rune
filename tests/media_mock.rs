@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use rune::media::decrypt_blob;
-use rune::{Client, Config, MediaUpload, Message, Session, Tokens};
+use rune::{Client, Config, FakeSigner, MediaUpload, Message, Session, Tokens};
 use serde_json::{Value, json};
 use wiremock::matchers::{method, path, path_regex};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
@@ -98,7 +98,7 @@ async fn plain_image_flow_v1_with_token_renewal() {
         .mount(&server)
         .await;
 
-    let client = Client::with_tokens(
+    let client = Client::with_signer(
         Config {
             gateway: server.uri(),
             obs: server.uri(),
@@ -108,6 +108,7 @@ async fn plain_image_flow_v1_with_token_renewal() {
             access_token: Some("A".into()),
             ..Default::default()
         },
+        FakeSigner,
     )
     .unwrap();
     let sent = client
@@ -146,7 +147,7 @@ async fn plain_download_paths() {
         .respond_with(ResponseTemplate::new(200).set_body_bytes(b"U".to_vec()))
         .mount(&server)
         .await;
-    let client = Client::with_tokens(
+    let client = Client::with_signer(
         Config {
             gateway: server.uri(),
             obs: server.uri(),
@@ -156,6 +157,7 @@ async fn plain_download_paths() {
             access_token: Some("A".into()),
             ..Default::default()
         },
+        FakeSigner,
     )
     .unwrap();
     let mut m = Message {
@@ -207,7 +209,7 @@ async fn parallel_downloads_share_the_obs_token() {
         })
         .mount(&server)
         .await;
-    let client = Client::with_tokens(
+    let client = Client::with_signer(
         Config {
             gateway: server.uri(),
             obs: server.uri(),
@@ -217,6 +219,7 @@ async fn parallel_downloads_share_the_obs_token() {
             access_token: Some("A".into()),
             ..Default::default()
         },
+        FakeSigner,
     )
     .unwrap();
     let downloads = (0..8).map(|i| {
@@ -268,7 +271,7 @@ async fn untrusted_media_links_and_oversized_bodies_are_refused() {
         .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![0u8; 21 * 1024 * 1024]))
         .mount(&server)
         .await;
-    let client = Client::with_tokens(
+    let client = Client::with_signer(
         Config {
             gateway: server.uri(),
             obs: server.uri(),
@@ -278,6 +281,7 @@ async fn untrusted_media_links_and_oversized_bodies_are_refused() {
             access_token: Some("A".into()),
             ..Default::default()
         },
+        FakeSigner,
     )
     .unwrap();
     let with_url = |id: &str, key: &str, url: String| {

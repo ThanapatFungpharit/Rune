@@ -7803,12 +7803,7 @@ mod tests {
         assert_eq!((u.name.as_str(), u.status.as_str()), ("Caz", "busy"));
         // A fresh App reads the names back.
         let (tx, _rx) = mpsc::unbounded_channel();
-        let b = App::new(
-            Client::new(Config::default()).unwrap(),
-            "Ume".into(),
-            tx,
-            a.store.clone(),
-        );
+        let b = App::new(test_client(Config::default()), "Ume".into(), tx, a.store.clone());
         assert_eq!(b.name(&mid), "Caz");
     }
 
@@ -8062,10 +8057,16 @@ mod tests {
         assert_eq!(a.store.user("Ua").unwrap().unwrap().name, "Alice");
     }
 
+    /// A client that signs with `FakeSigner`, so the tests need no ltsm.wasm (no test
+    /// reaches LINE).
+    pub(super) fn test_client(config: Config) -> Client {
+        Client::with_signer(config, rune::Tokens::default(), rune::FakeSigner).unwrap()
+    }
+
     pub(super) fn app() -> App {
         let (tx, _rx) = mpsc::unbounded_channel();
         let mut a = App::new(
-            Client::new(Config::default()).unwrap(),
+            test_client(Config::default()),
             "Ume".into(),
             tx,
             Store::open_in_memory().unwrap(),
@@ -9098,7 +9099,7 @@ mod tests {
         // Held in one store, approved but never acknowledged in another.
         for (store, sent) in [(a.store.clone(), false), (b.store.clone(), true)] {
             let (tx, _rx) = mpsc::unbounded_channel();
-            let mut c = App::new(Client::new(Config::default()).unwrap(), "Ume".into(), tx, store);
+            let mut c = App::new(test_client(Config::default()), "Ume".into(), tx, store);
             c.prefs.read_receipts = true;
             c.chats.push(ChatEntry {
                 mid: "Ua".into(),
@@ -9229,12 +9230,7 @@ mod tests {
         assert!(take_sent(&mut a).is_empty());
         // A later run without the flag sends it once the chat is open there.
         let (tx, _rx) = mpsc::unbounded_channel();
-        let mut b = App::new(
-            Client::new(Config::default()).unwrap(),
-            "Ume".into(),
-            tx,
-            a.store.clone(),
-        );
+        let mut b = App::new(test_client(Config::default()), "Ume".into(), tx, a.store.clone());
         b.prefs.read_receipts = true;
         b.chats.push(ChatEntry {
             mid: "Ua".into(),
@@ -9816,12 +9812,7 @@ mod tests {
 
         // The active list survives restarting the app.
         let (tx, _rx) = mpsc::unbounded_channel();
-        let b = App::new(
-            Client::new(Config::default()).unwrap(),
-            "Ume".into(),
-            tx,
-            a.store.clone(),
-        );
+        let b = App::new(test_client(Config::default()), "Ume".into(), tx, a.store.clone());
         assert_eq!(b.pinned, ["Ua"]);
         assert_eq!(b.pin_list.as_deref(), Some("Office"));
 
@@ -9875,11 +9866,10 @@ mod tests {
         a.no_read_receipts_flag = false;
         a.prefs.read_receipts = true;
         // Opening a chat fetches history: LINE is a closed local port.
-        a.client = Client::new(Config {
+        a.client = test_client(Config {
             gateway: "http://127.0.0.1:9".into(),
             ..Config::default()
-        })
-        .unwrap();
+        });
         for mid in ["Uc", "Ud"] {
             a.chats.push(ChatEntry {
                 mid: mid.into(),
@@ -10148,12 +10138,7 @@ mod tests {
         );
 
         let (tx, _rx) = mpsc::unbounded_channel();
-        let b = App::new(
-            Client::new(Config::default()).unwrap(),
-            "Ume".into(),
-            tx,
-            a.store.clone(),
-        );
+        let b = App::new(test_client(Config::default()), "Ume".into(), tx, a.store.clone());
         assert_eq!(b.pinned, ["Ua", "Ub"]);
         assert_eq!(b.chats.iter().position(|c| c.mid == "Ua"), Some(1));
 
@@ -10630,12 +10615,7 @@ mod tests {
             .put_message("Cg", &sent("100", "Ua", "Cg", "see you"), None)
             .unwrap();
         let (tx, _rx) = mpsc::unbounded_channel();
-        let mut a = App::new(
-            Client::new(Config::default()).unwrap(),
-            "Ume".into(),
-            tx,
-            store.clone(),
-        );
+        let mut a = App::new(test_client(Config::default()), "Ume".into(), tx, store.clone());
         a.no_read_receipts_flag = true;
         assert_eq!(a.chats.len(), 1, "chat list shown before any request");
         assert_eq!(
@@ -10682,7 +10662,7 @@ mod tests {
             .collect();
         store.put_messages("Ua", &history, None).unwrap();
         let (tx, _rx) = mpsc::unbounded_channel();
-        let mut a = App::new(Client::new(Config::default()).unwrap(), "Ume".into(), tx, store);
+        let mut a = App::new(test_client(Config::default()), "Ume".into(), tx, store);
         a.no_read_receipts_flag = true;
         // A message arrives while another chat (or none) is open.
         a.on_operation(op(serde_json::json!({"revision": 5, "type": 26,
@@ -10709,7 +10689,7 @@ mod tests {
             "id": "Cold", "midType": 2, "lastMessages": [], "unreadCount": "3",
             "lastDeliveredMessageId": {"deliveredTime": "1768177972896", "messageId": "596172781734330507"},
             "lastSeenMessageId": "596172781734330500"}]});
-        let c = parse_boxes(&Client::new(Config::default()).unwrap(), &page).await;
+        let c = parse_boxes(&test_client(Config::default()), &page).await;
         assert_eq!(c.len(), 1);
         assert_eq!(c[0].last_time, 1_768_177_972_896);
         assert_eq!(c[0].last_id.as_deref(), Some("596172781734330507"));
@@ -12600,12 +12580,7 @@ mod tests {
         assert!(stored.contains(r#""messages.reply":["ctrl-t"]"#), "{stored}");
         keymap::install(keymap::Keymap::default());
         let (tx, _rx) = mpsc::unbounded_channel();
-        let b = App::new(
-            Client::new(Config::default()).unwrap(),
-            "Ume".into(),
-            tx,
-            a.store.clone(),
-        );
+        let b = App::new(test_client(Config::default()), "Ume".into(), tx, a.store.clone());
         assert!(b.key_problems.is_empty());
         let ctrl_t = KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL);
         assert_eq!(keymap::resolve(keymap::Ctx::Messages, &ctrl_t), Some(Cmd::Reply));
@@ -12735,7 +12710,7 @@ mod tests {
             )
             .unwrap();
         let (tx, _rx) = mpsc::unbounded_channel();
-        let mut a = App::new(Client::new(Config::default()).unwrap(), "Ume".into(), tx, store);
+        let mut a = App::new(test_client(Config::default()), "Ume".into(), tx, store);
         assert_eq!(a.key_problems.len(), 1, "{:?}", a.key_problems);
         let ctrl_t = KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL);
         assert_eq!(keymap::resolve(Ctx::Messages, &ctrl_t), Some(Cmd::Reply));
@@ -13016,12 +12991,7 @@ mod tests {
             .set("setting.keys", r#"{"messages.reply":["ctrl-q"]}"#)
             .unwrap();
         let (tx, _rx) = mpsc::unbounded_channel();
-        let mut b = App::new(
-            Client::new(Config::default()).unwrap(),
-            "Ume".into(),
-            tx,
-            store.clone(),
-        );
+        let mut b = App::new(test_client(Config::default()), "Ume".into(), tx, store.clone());
         assert_eq!(reply(&b), "Ctrl-q");
         b.use_keys_file(file.clone());
         assert_eq!(reply(&b), "Ctrl-y");
@@ -13033,12 +13003,7 @@ mod tests {
         // A file half-way through an edit is neither used nor overwritten.
         std::fs::write(&file, "{ \"messages.reply\": [").unwrap();
         let (tx, _rx) = mpsc::unbounded_channel();
-        let mut c = App::new(
-            Client::new(Config::default()).unwrap(),
-            "Ume".into(),
-            tx,
-            store.clone(),
-        );
+        let mut c = App::new(test_client(Config::default()), "Ume".into(), tx, store.clone());
         c.use_keys_file(file.clone());
         assert_eq!(reply(&c), "Ctrl-y", "the stored ones are used");
         assert!(
@@ -13104,7 +13069,7 @@ mod tests {
             .collect();
         store.put_messages("Ua", &msgs, None).unwrap();
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let mut a = App::new(Client::new(Config::default()).unwrap(), "Ume".into(), tx, store);
+        let mut a = App::new(test_client(Config::default()), "Ume".into(), tx, store);
         a.names.insert("Ua".into(), "Alice".into());
         a.open_chat("Ua".into());
         assert!(

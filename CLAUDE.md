@@ -17,7 +17,8 @@ cargo build                                    # library + CLI example
 cargo build --release --features tui --bin rune-tui
 cargo clippy --all-targets --features tui      # kept at zero warnings
 cargo fmt                                      # rustfmt.toml: max_width = 110
-cargo test --features tui                      # unit, mock-gateway, signing vectors (no network)
+cargo test --features tui                      # unit, mock-gateway, UI (no network, no ltsm.wasm: FakeSigner)
+cargo test --features tui,ltsm-tests          # + the tests that run ltsm.wasm (signing vectors, E2EE, QR login)
 cargo test --test client_mock must_refresh     # one integration test by name filter
 cargo test --lib media::                       # unit tests of one module
 cargo test --features tui plugins::            # plugin host: discovery, lifecycle, sandbox failures
@@ -54,6 +55,12 @@ an option in `cli::USAGE` is missing from it. The default session is `cli::sessi
 XDG on Unix, `%LOCALAPPDATA%`/`%APPDATA%` on Windows, an absolute `XDG_*` wins everywhere; never read
 `HOME` elsewhere) (the dir is created 0700 at every start, before the `ltsm.wasm` check), falling back to `./session.json` while only that exists.
 
+Tests that run `ltsm.wasm` (`tests/ltsm.rs`, `e2ee::key_cache_tests`, QR login in `client_mock`) carry
+`#[cfg_attr(not(feature = "ltsm-tests"), ignore = "needs ltsm.wasm")]`: without the feature they are
+reported as ignored. Every other test builds its client with `Client::with_signer(…, FakeSigner)` (the
+TUI's `tests::test_client`) and must not need the file; mocks compare `x-hmac` with
+`FakeSigner::signature`. CI runs with `ltsm-tests` when it can get the 3.7.2 wasm.
+
 Opt-in (`#[ignore]`) tests need a real logged-in `session.json` (never committed)
 because `ltsm.wasm` rejects made-up mids — real-format mids are MAC-protected:
 
@@ -78,7 +85,7 @@ the 2.3 MB wasm unoptimized takes ~15 s per `Ltsm::new()`.
 
 **Signing / crypto via LINE's own wasm.** Every gateway request needs an
 `X-Hmac` computed inside LINE's `ltsm.wasm`, which is never shipped: `src/ltsm/locate.rs` finds the
-user's own copy at run time (`$RUNE_LTSM`, `~/.local/share/rune/`, `./assets/` — gitignored, the tests use it —
+user's own copy at run time (`$RUNE_LTSM`, `~/.local/share/rune/`, `./assets/` — gitignored, the `ltsm-tests` use it —
 then installed Chrome-family extensions), accepting only sha256 `58bb4e18…`; `rune-tui` shows `WasmProblem::help` and exits without it.
 `src/ltsm/runtime.rs` hosts it in wasmtime by re-implementing the 40 minified
 Emscripten imports from `ltsmSandbox.js` (`a.a`…`a.N`): syscall stubs,
@@ -93,8 +100,10 @@ created during the call (C++ destructors never run).
 
 **Request path.** `Client` (cheap `Clone`, `Arc<Transport>`) → `Transport::call`:
 `POST /api/<ns>/thrift/<Ns>/<Svc>/<method>` with a JSON array of positional args,
-signed over the exact bytes sent, re-signed on every retry/replay because the
-key depends on the access token. Retries (5xx, network errors, retryable API
+signed over the exact bytes sent (`Transport`'s `signer::Signer`: `LtsmSigner` for `Client::new`/`with_tokens`,
+any signer for `Client::with_signer`; the client's one `Ltsm` sits in `signer::SharedLtsm`, loaded on first use
+for `with_signer` clients, and internal E2EE/login code reaches it through `Client::in_ltsm`), re-signed on every
+retry/replay because the key depends on the access token. Retries (5xx, network errors, retryable API
 errors; `Config::max_retries`) wait `Config::retry_base_delay`, doubled per retry up to
 `MAX_RETRY_DELAY`, each wait randomised to half to all of it. Responses must be `{"message":"OK","data":…}`;
 errors carry an outer gateway code wrapping an inner `TalkException` code (`error.rs::parse_error`). TalkException 119 →

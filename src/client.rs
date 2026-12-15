@@ -13,6 +13,7 @@ use crate::ltsm::Ltsm;
 use crate::models::{
     Chat, Contact, Message, OutgoingMessage, Profile, chat_attribute, contact_setting, sync_reason, value_i64,
 };
+use crate::signer::{LtsmSigner, SharedLtsm, Signer};
 use crate::transport::{CallOpts, Config, Tokens, Transport};
 
 /// `getContactsV2` batch size (the extension's fallback for `limit.sync.contacts`).
@@ -219,10 +220,26 @@ impl Client {
 
     /// A client using existing credentials.
     pub fn with_tokens(config: Config, tokens: Tokens) -> Result<Self> {
-        Self::from_parts(config, tokens, Ltsm::new()?)
+        let ltsm = Arc::new(SharedLtsm::loaded(Ltsm::new()?));
+        Self::from_parts(config, tokens, Arc::new(LtsmSigner(ltsm.clone())), ltsm)
     }
 
-    pub(crate) fn from_parts(config: Config, tokens: Tokens, ltsm: Ltsm) -> Result<Self> {
+    /// A client whose requests `signer` signs, for tests against a mock gateway (with
+    /// [`FakeSigner`](crate::signer::FakeSigner)); LINE only accepts the signatures of
+    /// [`Client::with_tokens`].
+    ///
+    /// Needs no `ltsm.wasm` until a Letter Sealing or QR login step does: the module is
+    /// loaded then, and that step fails with [`Error::Ltsm`] if it cannot be.
+    pub fn with_signer(config: Config, tokens: Tokens, signer: impl Signer + 'static) -> Result<Self> {
+        Self::from_parts(config, tokens, Arc::new(signer), Arc::new(SharedLtsm::unloaded()))
+    }
+
+    fn from_parts(
+        config: Config,
+        tokens: Tokens,
+        signer: Arc<dyn Signer>,
+        ltsm: Arc<SharedLtsm>,
+    ) -> Result<Self> {
         // reqSeq de-duplicates requests server-side. The reference client
         // restarts at 1 each process; seeding from the clock avoids replaying
         // sequence numbers across restarts (inferred safeguard, int32 range).
@@ -231,7 +248,7 @@ impl Client {
             .map(|d| (d.as_secs() % 1_000_000) as i64 * 1000)
             .unwrap_or(0);
         Ok(Client {
-            t: Arc::new(Transport::new(config, tokens, ltsm)?),
+            t: Arc::new(Transport::new(config, tokens, signer, ltsm)?),
             req_seq: Arc::new(AtomicI64::new(seed)),
             e2ee: Arc::default(),
             media: Arc::default(),
@@ -355,8 +372,27 @@ impl Client {
     }
 
     /// Run a closure against the secure module (E2EE primitives, signing).
+    ///
+    /// # Panics
+    ///
+    /// When the client was made by [`Client::with_signer`] and `ltsm.wasm` cannot be
+    /// loaded; [`Client::try_with_ltsm`] returns that error instead.
     pub fn with_ltsm<R>(&self, f: impl FnOnce(&mut Ltsm) -> R) -> R {
-        f(&mut self.t.ltsm.lock().unwrap())
+        self.try_with_ltsm(f).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// Like [`Client::with_ltsm`], with an error when the module cannot be loaded.
+    pub fn try_with_ltsm<R>(&self, f: impl FnOnce(&mut Ltsm) -> R) -> Result<R> {
+        Ok(self.t.ltsm.with(f)?)
+    }
+
+    /// `f`'s result, run against the secure module: `f`'s error or a failure to load the
+    /// module.
+    pub(crate) fn in_ltsm<R, E>(&self, f: impl FnOnce(&mut Ltsm) -> std::result::Result<R, E>) -> Result<R>
+    where
+        Error: From<E>,
+    {
+        Ok(self.try_with_ltsm(f)??)
     }
 
     async fn talk(&self, method: &str, args: Value) -> Result<Value> {

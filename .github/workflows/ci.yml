@@ -3,12 +3,14 @@
 # commands do not build (plugin-sdk, plugins/snippets, the vendored crossterm
 # patch). The #[ignore]d tests need a real LINE session and are never run here.
 #
-# Most of rune's tests run LINE's ltsm.wasm, which is never committed. CI takes
-# it from LINE's Chrome extension as the Chrome Web Store serves it today: only
-# a module whose SHA-256 is the one rune accepts (src/ltsm/locate.rs, extension
-# 3.7.2) is used, kept in the Actions cache (never an artifact, never in git).
-# When the store serves another version or cannot be reached, those tests are
-# only compiled, and the run says so with a warning.
+# A few of rune's tests run LINE's ltsm.wasm (signing vectors, Letter Sealing,
+# QR login: the `ltsm-tests` feature), which is never committed; the rest sign
+# with a fake signer and always run. CI takes the wasm from LINE's Chrome
+# extension as the Chrome Web Store serves it today: only a module whose SHA-256
+# is the one rune accepts (src/ltsm/locate.rs, extension 3.7.2) is used, kept in
+# the Actions cache (never an artifact, never in git). When the store serves
+# another version or cannot be reached, those tests are reported as ignored,
+# and the run says so with a warning.
 name: ci
 
 on:
@@ -147,14 +149,14 @@ jobs:
       - name: Test
         if: steps.ltsm.outputs.found == 'true'
         # --no-fail-fast: one failing test binary does not hide the others.
-        run: cargo test --locked --features tui --no-fail-fast
+        run: cargo test --locked --features tui,ltsm-tests --no-fail-fast
 
-      - name: Build the tests (no ltsm.wasm to run them)
+      - name: Test (no ltsm.wasm, its tests ignored)
         if: steps.ltsm.outputs.found != 'true'
         shell: bash
         run: |
-          echo "::warning::rune's tests were compiled but not run: they need LINE's ltsm.wasm (3.7.2), which CI could not get (see the step above)"
-          cargo test --locked --features tui --no-run
+          echo "::warning::the tests that need LINE's ltsm.wasm (3.7.2) were not run: CI could not get it (see the step above)"
+          cargo test --locked --features tui --no-fail-fast
 
   crates:
     name: plugin-sdk, snippets, crossterm patch

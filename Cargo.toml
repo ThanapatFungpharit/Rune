@@ -56,6 +56,9 @@ wat = "1.263.0"
 store = ["dep:rusqlite"]
 # The terminal chat app (`cargo run --release --features tui --bin rune-tui`).
 tui = ["store", "dep:rqrr", "dep:ratatui", "dep:crossterm", "dep:chrono", "dep:unicode-width", "dep:qrcode", "dep:ratatui-image", "dep:tracing-subscriber", "dep:rune-plugin", "tokio/signal"]
+# Runs the tests that need LINE's ltsm.wasm (signing vectors, Letter Sealing, QR login);
+# without it they are reported as ignored. Adds nothing to the library.
+ltsm-tests = []
 
 [[bin]]
 name = "rune-tui"

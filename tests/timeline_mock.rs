@@ -1,7 +1,7 @@
 //! Profile covers and album photos against a mock gateway and OBS.
 
 use base64::Engine as _;
-use rune::{Client, Config, Message, Tokens};
+use rune::{Client, Config, FakeSigner, Message, Tokens};
 use serde_json::{Value, json};
 use wiremock::matchers::{body_json, header, method, path, query_param};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
@@ -25,7 +25,7 @@ fn client(server: &MockServer) -> Client {
         max_retries: 0,
         ..Config::default()
     };
-    Client::with_tokens(config, tokens).unwrap()
+    Client::with_signer(config, tokens, FakeSigner).unwrap()
 }
 
 /// `issueChannelToken` for the timeline channel, and our profile (for `regionCode`).
@@ -66,10 +66,7 @@ async fn cover_is_fetched_and_downloaded_with_the_channel_token() {
         .respond_with(|req: &Request| {
             // Signed over the path and query, like any gateway GET.
             let pq = format!("{}?{}", req.url.path(), req.url.query().unwrap());
-            let want = rune::ltsm::Ltsm::new()
-                .unwrap()
-                .hmac("ACCESS-1", &pq, "")
-                .unwrap();
+            let want = FakeSigner::signature("ACCESS-1", &pq, "");
             assert_eq!(req.headers.get("x-hmac").unwrap().to_str().unwrap(), want);
             ok(json!({
                 "coverObsInfo": {"objectId": "abc", "obsNamespace": "c", "serviceName": "myhome"},
