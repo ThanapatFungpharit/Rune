@@ -11647,17 +11647,24 @@ mod tests {
         a.focus = Focus::Input;
         while rx.try_recv().is_ok() {} // whatever starting it sent
         submit(&mut a, "/snip add hi");
-        let woke = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        // Each reply wakes the app once, and the reply to opening the chat
+        // can still be on its way (slow threads, as on Windows CI): handle
+        // wakes until the command's form has come through them.
+        let form_shown = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
                 if let Some(AppEvent::PluginReplies) = rx.recv().await {
-                    break;
+                    a.on_event(AppEvent::PluginReplies);
+                    if matches!(&a.modal, Some(Modal::Form(_))) {
+                        break;
+                    }
                 }
             }
         })
         .await;
-        assert!(woke.is_ok(), "the app hears that replies are waiting");
-        a.on_event(AppEvent::PluginReplies);
-        assert!(matches!(&a.modal, Some(Modal::Form(_))));
+        assert!(
+            form_shown.is_ok(),
+            "the plugin's form reaches the app through its event channel"
+        );
     }
 
     /// Select the row of the open plugin page whose label has `label`.
