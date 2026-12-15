@@ -52,7 +52,14 @@ pub struct Config {
     pub timeout: Duration,
     /// Extra attempts on 5xx, network errors and retryable API errors.
     pub max_retries: u32,
+    /// Wait before the first retry; each later retry waits twice as long (up to
+    /// [`MAX_RETRY_DELAY`]), every wait randomised to between half and all of it
+    /// so clients that failed together do not retry together.
+    pub retry_base_delay: Duration,
 }
+
+/// The longest wait between two attempts of one request.
+pub const MAX_RETRY_DELAY: Duration = Duration::from_secs(4);
 
 impl Default for Config {
     fn default() -> Self {
@@ -63,6 +70,7 @@ impl Default for Config {
             user_agent: DEFAULT_USER_AGENT.to_owned(),
             timeout: Duration::from_secs(30),
             max_retries: 2,
+            retry_base_delay: Duration::from_millis(500),
         }
     }
 }
@@ -551,6 +559,7 @@ impl Transport {
                 Err(e) if attempt < self.config.max_retries && !e.is_builder() => {
                     tracing::warn!(%path, "request failed, retrying: {e}");
                     attempt += 1;
+                    self.wait_before_retry(attempt).await;
                     continue;
                 }
                 Err(e) => return Err(e.into()),
@@ -558,6 +567,7 @@ impl Transport {
             let status = resp.status().as_u16();
             if status >= 500 && attempt < self.config.max_retries {
                 attempt += 1;
+                self.wait_before_retry(attempt).await;
                 continue;
             }
             let text = resp.text().await?;
@@ -575,6 +585,7 @@ impl Transport {
                     }
                     if api.is_retryable() && attempt < self.config.max_retries {
                         attempt += 1;
+                        self.wait_before_retry(attempt).await;
                         continue;
                     }
                     if api.must_refresh_token() {
@@ -583,6 +594,14 @@ impl Transport {
                     return Err(api.into());
                 }
             }
+        }
+    }
+
+    /// Sleep before retry number `attempt` (1 for the first retry).
+    async fn wait_before_retry(&self, attempt: u32) {
+        let delay = retry_delay(self.config.retry_base_delay, attempt, rand_unit());
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
         }
     }
 
@@ -704,6 +723,16 @@ impl Transport {
     }
 }
 
+/// The wait before retry number `attempt` (from 1): `base` doubled per
+/// earlier retry, capped at [`MAX_RETRY_DELAY`], then scaled by `0.5 + unit / 2`
+/// for a `unit` in `[0, 1)`.
+fn retry_delay(base: Duration, attempt: u32, unit: f64) -> Duration {
+    let doubled = base.saturating_mul(1u32.checked_shl(attempt.saturating_sub(1)).unwrap_or(u32::MAX));
+    doubled
+        .min(MAX_RETRY_DELAY)
+        .mul_f64(0.5 + unit.clamp(0.0, 1.0) / 2.0)
+}
+
 fn rand_unit() -> f64 {
     let mut b = [0u8; 8];
     let _ = getrandom::fill(&mut b);
@@ -734,6 +763,26 @@ pub(crate) fn decode(path: &str, status: u16, text: &str) -> std::result::Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_waits_grow_capped_and_randomised() {
+        let base = Duration::from_millis(500);
+        // Doubling per retry, between half and all of it.
+        assert_eq!(retry_delay(base, 1, 0.0), Duration::from_millis(250));
+        assert_eq!(retry_delay(base, 1, 1.0), Duration::from_millis(500));
+        assert_eq!(retry_delay(base, 2, 1.0), Duration::from_secs(1));
+        assert_eq!(retry_delay(base, 3, 0.5), Duration::from_millis(1500));
+        // Capped, however many retries.
+        assert_eq!(retry_delay(base, 4, 1.0), MAX_RETRY_DELAY);
+        assert_eq!(retry_delay(base, 40, 1.0), MAX_RETRY_DELAY);
+        assert_eq!(retry_delay(base, 40, 0.0), MAX_RETRY_DELAY / 2);
+        // No base delay, no wait (tests and callers that want the old behaviour).
+        assert_eq!(retry_delay(Duration::ZERO, 3, 0.7), Duration::ZERO);
+        for _ in 0..100 {
+            let d = retry_delay(base, 1, rand_unit());
+            assert!((Duration::from_millis(250)..=Duration::from_millis(500)).contains(&d));
+        }
+    }
 
     #[test]
     fn ok_envelope_is_unwrapped() {

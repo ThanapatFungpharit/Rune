@@ -92,7 +92,9 @@ created during the call (C++ destructors never run).
 **Request path.** `Client` (cheap `Clone`, `Arc<Transport>`) → `Transport::call`:
 `POST /api/<ns>/thrift/<Ns>/<Svc>/<method>` with a JSON array of positional args,
 signed over the exact bytes sent, re-signed on every retry/replay because the
-key depends on the access token. Responses must be `{"message":"OK","data":…}`;
+key depends on the access token. Retries (5xx, network errors, retryable API
+errors; `Config::max_retries`) wait `Config::retry_base_delay`, doubled per retry up to
+`MAX_RETRY_DELAY`, each wait randomised to half to all of it. Responses must be `{"message":"OK","data":…}`;
 errors carry an outer gateway code wrapping an inner `TalkException` code (`error.rs::parse_error`). TalkException 119 →
 `/api/auth/tokenRefresh` → replay
 once; token changes are broadcast on a `watch` channel (`subscribe_tokens`) so
