@@ -3,12 +3,12 @@
 # commands do not build (plugin-sdk, plugins/snippets, the vendored crossterm
 # patch). The #[ignore]d tests need a real LINE session and are never run here.
 #
-# Most of rune's tests run LINE's ltsm.wasm, which is never committed. To run
-# them here, set the repository secret RUNE_LTSM_URL to an https address CI can
-# download your copy from: it is checked against the SHA-256 rune accepts
-# (src/ltsm/locate.rs) and put in assets/. Without the secret (and in pull
-# requests from forks, which get no secrets) those tests are only compiled, and
-# the run says so with a warning.
+# Most of rune's tests run LINE's ltsm.wasm, which is never committed. CI takes
+# it from LINE's Chrome extension as the Chrome Web Store serves it today: only
+# a module whose SHA-256 is the one rune accepts (src/ltsm/locate.rs, extension
+# 3.7.2) is used, kept in the Actions cache (never an artifact, never in git).
+# When the store serves another version or cannot be reached, those tests are
+# only compiled, and the run says so with a warning.
 name: ci
 
 on:
@@ -74,30 +74,73 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked --all-targets --features tui -- -D warnings
 
-      - name: Fetch ltsm.wasm
+      - name: Read the ltsm.wasm rune accepts
+        id: want
+        shell: bash
+        run: |
+          sha=$(sed -n 's/^pub const LTSM_SHA256: &str = "\([0-9a-f]\{64\}\)";/\1/p' src/ltsm/locate.rs)
+          id=$(sed -n 's/^const EXTENSION_ID: &str = "\([a-p]\{32\}\)";/\1/p' src/ltsm/locate.rs)
+          [ -n "$sha" ] && [ -n "$id" ] || { echo "::error::LTSM_SHA256 or EXTENSION_ID not found in src/ltsm/locate.rs"; exit 1; }
+          echo "sha=$sha" >>"$GITHUB_OUTPUT"
+          echo "id=$id" >>"$GITHUB_OUTPUT"
+
+      # Keyed by the accepted SHA-256, shared by the three systems. Only a file
+      # that matched is ever saved.
+      - uses: actions/cache@v5
+        with:
+          path: assets/ltsm.wasm
+          key: ltsm-wasm-${{ steps.want.outputs.sha }}
+          enableCrossOsArchive: true
+
+      - name: Get ltsm.wasm from LINE's Chrome extension
         id: ltsm
         shell: bash
         env:
-          RUNE_LTSM_URL: ${{ secrets.RUNE_LTSM_URL }}
+          LTSM_SHA256: ${{ steps.want.outputs.sha }}
+          EXTENSION_ID: ${{ steps.want.outputs.id }}
         run: |
-          if [ -z "$RUNE_LTSM_URL" ]; then
-            echo "found=false" >>"$GITHUB_OUTPUT"
-            exit 0
+          if [ "$RUNNER_OS" = Windows ]; then py=python; else py=python3; fi
+          if [ ! -f assets/ltsm.wasm ]; then
+            crx="$RUNNER_TEMP/line-extension.crx"
+            # The Web Store's update service; it always serves the newest version.
+            if ! curl --fail --silent --show-error --location --retry 3 -o "$crx" \
+                "https://clients2.google.com/service/update2/crx?response=redirect&prodversion=140.0&acceptformat=crx2,crx3&x=id%3D${EXTENSION_ID}%26uc"; then
+              echo "::warning::could not download LINE's Chrome extension from the Chrome Web Store"
+              echo "found=false" >>"$GITHUB_OUTPUT"
+              exit 0
+            fi
+            mkdir -p assets
+            # A CRX is a zip with a header in front, which zipfile skips. Only a
+            # .wasm member with the accepted hash is written; nothing else is unpacked.
+            "$py" -I - "$crx" assets/ltsm.wasm <<'PY' || echo "::warning::the downloaded extension could not be read"
+          import hashlib, json, os, sys, zipfile
+          crx, out = sys.argv[1], sys.argv[2]
+          want = os.environ["LTSM_SHA256"]
+          with zipfile.ZipFile(crx) as z:
+              try:
+                  version = json.loads(z.read("manifest.json").decode("utf-8-sig")).get("version", "?")
+              except Exception:
+                  version = "?"
+              print(f"LINE extension version on the Chrome Web Store: {version}")
+              for name in z.namelist():
+                  if name.endswith(".wasm"):
+                      data = z.read(name)
+                      digest = hashlib.sha256(data).hexdigest()
+                      print(f"{name}: sha256 {digest}")
+                      if digest == want:
+                          with open(out, "wb") as f:
+                              f.write(data)
+                          sys.exit(0)
+          print(f"::warning::the Chrome Web Store serves LINE extension {version}, and none of its wasm modules has the SHA-256 rune accepts (the 3.7.2 build)")
+          PY
+            rm -f "$crx"
           fi
-          mkdir -p assets
-          curl --fail --silent --show-error --location --proto '=https' --retry 3 \
-            -o assets/ltsm.wasm "$RUNE_LTSM_URL"
-          want=$(sed -n 's/^pub const LTSM_SHA256: &str = "\([0-9a-f]*\)";/\1/p' src/ltsm/locate.rs)
-          if command -v sha256sum >/dev/null; then
-            got=$(sha256sum assets/ltsm.wasm | cut -d' ' -f1)
+          if [ -f assets/ltsm.wasm ] && "$py" -I -c 'import hashlib, os, sys; sys.exit(hashlib.sha256(open("assets/ltsm.wasm", "rb").read()).hexdigest() != os.environ["LTSM_SHA256"])'; then
+            echo "found=true" >>"$GITHUB_OUTPUT"
           else
-            got=$(shasum -a 256 assets/ltsm.wasm | cut -d' ' -f1)
+            rm -f assets/ltsm.wasm
+            echo "found=false" >>"$GITHUB_OUTPUT"
           fi
-          if [ -z "$want" ] || [ "$got" != "$want" ]; then
-            echo "::error::the file at RUNE_LTSM_URL has SHA-256 $got, rune accepts ${want:-?} (src/ltsm/locate.rs)"
-            exit 1
-          fi
-          echo "found=true" >>"$GITHUB_OUTPUT"
 
       - name: Test
         if: steps.ltsm.outputs.found == 'true'
@@ -107,7 +150,7 @@ jobs:
         if: steps.ltsm.outputs.found != 'true'
         shell: bash
         run: |
-          echo "::warning::rune's tests were compiled but not run: they need ltsm.wasm (set the RUNE_LTSM_URL secret, see ci.yml)"
+          echo "::warning::rune's tests were compiled but not run: they need LINE's ltsm.wasm (3.7.2), which CI could not get (see the step above)"
           cargo test --locked --features tui --no-run
 
   crates:
