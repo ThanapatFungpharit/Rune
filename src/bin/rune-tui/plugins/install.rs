@@ -180,8 +180,10 @@ pub fn normalize_url(s: &str) -> Result<String, String> {
         return Err("give the repository's address".into());
     }
     let lower = s.to_ascii_lowercase();
+    // An absolute local path: `/…`, and on Windows also `C:\…` or `\\server\share\…`.
+    let absolute = s.starts_with('/') || std::path::Path::new(s).is_absolute();
     // Local paths may contain spaces; addresses may not.
-    let local = s.starts_with('/') || lower.starts_with("file://");
+    let local = absolute || lower.starts_with("file://");
     if s.starts_with('-') || s.chars().any(|c| c.is_control() || (c.is_whitespace() && !local)) {
         return Err("that is not a repository address".into());
     }
@@ -217,7 +219,7 @@ pub fn normalize_url(s: &str) -> Result<String, String> {
     if s.contains("::") || lower.contains("://") {
         return Err("only https://, ssh://, user@host:path, file:// or a local path".into());
     }
-    if s.starts_with('/') {
+    if absolute {
         return Ok(s.to_owned());
     }
     if s.starts_with('~') || s.starts_with('.') {

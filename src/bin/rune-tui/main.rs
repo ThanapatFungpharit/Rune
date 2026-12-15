@@ -12988,7 +12988,10 @@ mod tests {
         a.open_settings_at(settings::Tab::Shortcuts);
         let rows = a.settings_rows_for_test(settings::Tab::Shortcuts);
         assert!(
-            rows.iter().any(|r| r.contains("rune/keys.json: edit it")),
+            rows.iter().any(|r| r.contains(&format!(
+                "{}: edit it",
+                std::path::Path::new("rune").join("keys.json").display()
+            ))),
             "{rows:?}"
         );
         let Some(Modal::Settings(s)) = &mut a.modal else {

@@ -111,6 +111,20 @@ mod tests {
         }
     }
 
+    /// An absolute path on this platform (`/x` has no drive on Windows, so it is not one there).
+    #[cfg(windows)]
+    macro_rules! abs {
+        ($p:literal) => {
+            concat!("C:", $p)
+        };
+    }
+    #[cfg(not(windows))]
+    macro_rules! abs {
+        ($p:literal) => {
+            $p
+        };
+    }
+
     #[test]
     fn xdg_wins_only_when_absolute() {
         let get = with(&[
@@ -121,11 +135,15 @@ mod tests {
         let d = data_in(&get).unwrap();
         assert!(d.ends_with("rune"), "{d:?}");
         assert!(!d.starts_with("relative"), "{d:?}");
-        let get = with(&[("XDG_DATA_HOME", "/x"), ("HOME", "/h"), ("USERPROFILE", "/h")]);
-        assert_eq!(data_in(&get), Some(PathBuf::from("/x/rune")));
-        let get = with(&[("XDG_CONFIG_HOME", "/c"), ("XDG_CACHE_HOME", "/k")]);
-        assert_eq!(config_in(&get), Some(PathBuf::from("/c/rune")));
-        assert_eq!(cache_in(&get), Some(PathBuf::from("/k/rune")));
+        let get = with(&[
+            ("XDG_DATA_HOME", abs!("/x")),
+            ("HOME", "/h"),
+            ("USERPROFILE", "/h"),
+        ]);
+        assert_eq!(data_in(&get), Some(PathBuf::from(abs!("/x")).join("rune")));
+        let get = with(&[("XDG_CONFIG_HOME", abs!("/c")), ("XDG_CACHE_HOME", abs!("/k"))]);
+        assert_eq!(config_in(&get), Some(PathBuf::from(abs!("/c")).join("rune")));
+        assert_eq!(cache_in(&get), Some(PathBuf::from(abs!("/k")).join("rune")));
     }
 
     #[test]
