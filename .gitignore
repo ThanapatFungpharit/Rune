@@ -12,3 +12,4 @@ plugin-sdk/target
 
 assets/ltsm.wasm
 /dist
+/.idea/

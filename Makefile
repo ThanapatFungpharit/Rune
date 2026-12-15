@@ -5,6 +5,7 @@
 #   sudo make install PREFIX=/usr/local
 #   make uninstall               # same PREFIX as the install
 #   make dist                    # dist/rune-tui-<target>.tar.gz (+ .sha256) for install.sh
+#   make check                   # format, clippy and tests of every crate in the repo
 #
 # Packagers: `make build` then `make install PREFIX=/usr DESTDIR=$pkgdir`.
 # Only program files are installed: your session, messages and plugins live
@@ -28,7 +29,7 @@ else
 BIN := target/$(TARGET)/release/rune-tui
 endif
 
-.PHONY: all build install uninstall dist clean
+.PHONY: all build install uninstall dist check clean
 
 all: build
 
@@ -60,6 +61,20 @@ uninstall:
 # The archive install.sh deploys (a GitHub release holds one per target).
 dist:
 	scripts/dist.sh dist
+
+# Everything CI checks, in one go: rune itself and the crates its own commands
+# do not build (plugin-sdk, plugins/snippets, the vendored crossterm patch).
+# Most of rune's tests need LINE's ltsm.wasm (see CLAUDE.md); the opt-in
+# (#[ignore]) tests that need a real session are not run.
+check:
+	$(CARGO) fmt --check
+	cd plugin-sdk && $(CARGO) fmt --check
+	cd plugins/snippets && $(CARGO) fmt --check
+	$(CARGO) clippy --locked --all-targets --features tui -- -D warnings
+	$(CARGO) test --locked --features tui --no-fail-fast
+	cd plugin-sdk && $(CARGO) clippy --locked --all-targets -- -D warnings && $(CARGO) test --locked
+	cd plugins/snippets && $(CARGO) clippy --locked --all-targets -- -D warnings && $(CARGO) test --locked
+	cd vendor/crossterm && $(CARGO) test --lib --features event-stream --target-dir ../../target/vendor modify_other_keys
 
 clean:
 	$(CARGO) clean
