@@ -303,9 +303,15 @@ hints need the kitty protocol too: without it (`keymap::lone_modifiers`) the hel
 
 **Plugins (`src/bin/rune-tui/plugins/`, `overlays/plugin_ui.rs`, `plugin-sdk/`;
 contract in `docs/PLUGINS.md`).** WebAssembly modules run by their own wasmtime
-`Engine` (fuel metering, `StoreLimits`), not `ltsm`'s. `runtime::Sandbox` hosts one
-(exports `memory`/`rune_api_version`/`rune_alloc`/`rune_call`, sole import `rune.log`;
-every failure, even a wasmtime panic, is an `Err`). Settings › Plugins lists them and `plugin_ui::Manager` is one plugin's page
+`Engine` (fuel metering, epoch interruption for wall-clock deadlines, `StoreLimits`), not `ltsm`'s.
+`runtime::Sandbox` hosts one (exports `memory`/`rune_api_version`/`rune_alloc`/`rune_call`, sole import
+`rune.log`; every failure, even a wasmtime panic, is an `Err`); each call gets a `runtime::Budget` of fuel
+and time (`Limits::interactive` for user actions and `init`, the smaller `Limits::background` otherwise),
+the epoch ticker thread running only while plugin code runs. A running plugin's sandbox lives on its own
+thread (`plugins::Worker`, events in order): `Plugins` methods queue events and return at once; replies
+wake the loop as `AppEvent::PluginReplies` (`Plugins::on_reply`) and `Plugins::collect` turns them into
+`Effect`s; tests wait with `Plugins::settle` (`settle_plugins` in the app tests). Only stopping plugins
+(`shut_down`: disable, restart, reload, quit) waits, at most `shutdown_wait`, skipping queued events. Settings › Plugins lists them and `plugin_ui::Manager` is one plugin's page
 (`Esc` back to that list). `Plugins` (no screen code) does
 discovery (`<dir>/<id>/plugin.json`, id = directory name, no shared-writable files),
 approval (`setting.plugin.<id>.approved` = module SHA-256 + sorted permissions; re-checked

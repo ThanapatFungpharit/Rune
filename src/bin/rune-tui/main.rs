@@ -540,6 +540,8 @@ enum AppEvent {
     Failed(Job, String),
     /// A plugin was compiled (or not): start it.
     PluginLoaded(Box<plugins::Loaded>),
+    /// Plugins answered events (their threads run them): collect the replies.
+    PluginReplies,
     /// These plugin directories changed on disk (hot reload).
     PluginFiles(Vec<String>),
     /// A Git install or update made progress or ended.
@@ -4643,6 +4645,10 @@ impl App {
             AppEvent::Failed(job, msg) => self.on_failed(job, msg),
             AppEvent::PluginLoaded(done) => {
                 let fx = self.plugins.loaded(*done);
+                self.apply_plugin_effects(fx);
+            }
+            AppEvent::PluginReplies => {
+                let fx = self.plugins.collect();
                 self.apply_plugin_effects(fx);
             }
             AppEvent::PluginFiles(ids) => {
@@ -11323,12 +11329,21 @@ mod tests {
             let fx = a.plugins.loaded(job.run());
             a.apply_plugin_effects(fx);
         }
+        settle_plugins(&mut a);
         a
     }
 
     fn enable_now(a: &mut App, id: &str) {
         let job = a.plugins.enable(id).unwrap();
         let fx = a.plugins.loaded(job.run());
+        a.apply_plugin_effects(fx);
+        settle_plugins(a);
+    }
+
+    /// Wait for the plugins to answer what they were sent, as the event
+    /// loop would collect their replies.
+    fn settle_plugins(a: &mut App) {
+        let fx = a.plugins.settle();
         a.apply_plugin_effects(fx);
     }
 
@@ -11473,10 +11488,13 @@ mod tests {
 
         // A command opens the plugin's form; submitting it opens its view.
         submit(&mut a, "/snip add hi");
+        assert!(a.modal.is_none(), "the plugin answers a moment later");
+        settle_plugins(&mut a);
         assert!(matches!(&a.modal, Some(Modal::Form(f)) if f.fields[0].value.as_str() == "hi"));
         key(&mut a, KeyCode::Enter);
         type_text(&mut a, "Hello there");
         key(&mut a, KeyCode::Enter);
+        settle_plugins(&mut a);
         assert!(matches!(&a.modal, Some(Modal::PluginView(_))));
         let s = screen(&mut a);
         assert!(s.contains("Snippets (1)") && s.contains("Hello there"), "{s}");
@@ -11487,12 +11505,14 @@ mod tests {
 
         // Enter in the view types the snippet into the message line.
         key(&mut a, KeyCode::Enter);
+        settle_plugins(&mut a);
         assert!(a.modal.is_none());
         assert_eq!(a.input.as_str(), "Hello there");
         a.input.take();
 
         // Its key opens the view while typing; `?` lists the view's keys.
         key_with_modifiers(&mut a, KeyCode::Char('s'), KeyModifiers::ALT);
+        settle_plugins(&mut a);
         assert!(matches!(&a.modal, Some(Modal::PluginView(_))));
         key(&mut a, KeyCode::Char('?'));
         assert!(screen(&mut a).contains("insert"));
@@ -11579,6 +11599,7 @@ mod tests {
         a.open_chat("Ua".into());
         a.focus = Focus::Input;
         submit(&mut a, "/go");
+        settle_plugins(&mut a);
         assert!(a.status.contains("plugin crashy stopped"), "{}", a.status);
         assert!(matches!(
             a.plugins.get("crashy").unwrap().state,
@@ -11589,6 +11610,54 @@ mod tests {
         key(&mut a, KeyCode::Esc);
         type_text(&mut a, "still typing");
         assert_eq!(a.input.as_str(), "still typing");
+    }
+
+    #[tokio::test]
+    async fn a_late_plugin_form_never_replaces_a_screen_opened_meanwhile() {
+        let dir = plugins::tests::TempDir::new("late-form");
+        plugins::tests::snippets(&dir.0);
+        let mut a = plugin_app(&dir.0);
+        enable_now(&mut a, "snippets");
+        a.open_chat("Ua".into());
+        a.focus = Focus::Input;
+        submit(&mut a, "/snip add hi");
+        // Settings opened before the plugin's form arrived: they stay.
+        open_plugins(&mut a);
+        settle_plugins(&mut a);
+        assert!(matches!(&a.modal, Some(Modal::Settings(_))));
+        assert!(a.status.contains("wanted to show a form"), "{}", a.status);
+        // With nothing open, the form shows.
+        key(&mut a, KeyCode::Esc);
+        assert!(a.modal.is_none());
+        submit(&mut a, "/snip add hi");
+        settle_plugins(&mut a);
+        assert!(matches!(&a.modal, Some(Modal::Form(_))));
+    }
+
+    #[tokio::test]
+    async fn plugin_replies_reach_the_app_through_its_event_channel() {
+        let dir = plugins::tests::TempDir::new("wake");
+        plugins::tests::snippets(&dir.0);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut a = plugin_app(&dir.0);
+        a.tx = tx;
+        a.listen_to_plugins();
+        enable_now(&mut a, "snippets");
+        a.open_chat("Ua".into());
+        a.focus = Focus::Input;
+        while rx.try_recv().is_ok() {} // whatever starting it sent
+        submit(&mut a, "/snip add hi");
+        let woke = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Some(AppEvent::PluginReplies) = rx.recv().await {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(woke.is_ok(), "the app hears that replies are waiting");
+        a.on_event(AppEvent::PluginReplies);
+        assert!(matches!(&a.modal, Some(Modal::Form(_))));
     }
 
     /// Select the row of the open plugin page whose label has `label`.
