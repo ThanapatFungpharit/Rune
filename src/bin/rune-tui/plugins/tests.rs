@@ -84,21 +84,46 @@ pub(crate) fn snippets(dir: &Path) {
 
 fn plugins(store: &Store, dir: &TempDir) -> Plugins {
     Plugins::new(store.clone(), Some(dir.0.clone()), false, RESERVED).with_limits(Limits {
-        fuel: 20_000_000,
+        interactive: Budget {
+            fuel: 20_000_000,
+            time: Duration::from_secs(5),
+        },
+        background: Budget {
+            fuel: 20_000_000,
+            time: Duration::from_secs(5),
+        },
         ..Limits::default()
     })
 }
 
-/// Enable a plugin and load it synchronously.
+/// Enable a plugin, load it synchronously and wait for its `init`.
 fn enable(p: &mut Plugins, id: &str) -> Vec<Effect> {
     let job = p.enable(id).unwrap();
-    p.loaded(job.run())
+    let mut fx = p.loaded(job.run());
+    fx.extend(p.settle());
+    fx
 }
 
-/// Start whatever a scan decided to start.
+/// Start whatever a scan decided to start, and wait for their `init`.
 fn scan(p: &mut Plugins) -> Vec<Effect> {
     let jobs = p.scan();
-    jobs.into_iter().flat_map(|j| p.loaded(j.run())).collect()
+    let mut fx: Vec<Effect> = jobs.into_iter().flat_map(|j| p.loaded(j.run())).collect();
+    fx.extend(p.settle());
+    fx
+}
+
+/// What a call into the plugins led to once every plugin answered.
+fn answered(p: &mut Plugins, mut fx: Vec<Effect>) -> Vec<Effect> {
+    fx.extend(p.settle());
+    fx
+}
+
+/// `answered` for a call written inline: `answered!(p.command(…).unwrap())`.
+macro_rules! answered {
+    ($plugins:ident . $($call:tt)*) => {{
+        let fx = $plugins.$($call)*;
+        answered(&mut $plugins, fx)
+    }};
 }
 
 fn state(p: &Plugins, id: &str) -> State {
@@ -200,6 +225,7 @@ fn the_sample_plugin_adds_a_working_feature() {
 
     // /snip add → a form; submitting it stores the snippet and shows the list.
     let fx = p.command("snip", "add greet", None).unwrap();
+    let fx = answered(&mut p, fx);
     assert!(
         matches!(&fx[..], [Effect::Form { id, fields, .. }] if id == "add" && fields[0].value == "greet")
     );
@@ -210,6 +236,7 @@ fn the_sample_plugin_adds_a_working_feature() {
             values: vec!["greet".into(), "Good morning!".into()],
         },
     );
+    let fx = answered(&mut p, fx);
     assert!(
         fx.iter()
             .any(|e| matches!(e, Effect::OpenView { interactive: true, view } if view.lines.len() == 1))
@@ -217,9 +244,11 @@ fn the_sample_plugin_adds_a_working_feature() {
     assert_eq!(p.data("snippets").len(), 1);
     // /snip NAME types it into the message line.
     let fx = p.command("snip", "greet", None).unwrap();
+    let fx = answered(&mut p, fx);
     assert!(fx.contains(&Effect::InsertText("Good morning!".into())), "{fx:?}");
     // Alt-s opens the list.
     let fx = p.key('s', None).unwrap();
+    let fx = answered(&mut p, fx);
     assert!(matches!(&fx[..], [Effect::OpenView { view, .. }] if view.title == "Snippets (1)"));
     assert!(p.key('x', None).is_none());
 
@@ -233,6 +262,7 @@ fn the_sample_plugin_adds_a_working_feature() {
     scan(&mut again);
     assert_eq!(state(&again, "snippets"), State::Active);
     let fx = again.command("snip", "greet", None).unwrap();
+    let fx = answered(&mut again, fx);
     assert!(fx.contains(&Effect::InsertText("Good morning!".into())));
 
     // Disabled: off now and next run; the command says where it went.
@@ -448,6 +478,7 @@ fn a_plugin_that_misbehaves_later_is_stopped_and_the_rest_keep_going() {
         }
         assert_eq!(state(&p, id), State::Active, "{id}: {fx:?}");
         let fx = p.command("go", "", None).unwrap();
+        let fx = answered(&mut p, fx);
         assert!(
             matches!(state(&p, id), State::Failed(s) if s.contains(why)),
             "{id}: {:?}",
@@ -460,13 +491,16 @@ fn a_plugin_that_misbehaves_later_is_stopped_and_the_rest_keep_going() {
         assert!(statuses(&fx)[0].contains("stopped"), "{fx:?}");
         // The failed plugin's command is no longer dispatched to it.
         assert!(
-            matches!(&p.command("go", "", None).unwrap()[..], [Effect::Status(s)] if s.contains("see Ctrl-x › Plugins"))
+            matches!(&answered!(p.command("go", "", None).unwrap())[..], [Effect::Status(s)] if s.contains("see Ctrl-x › Plugins"))
         );
-        assert_eq!(statuses(&p.command("calm", "", None).unwrap()), ["zz-calm: ok"]);
+        assert_eq!(
+            statuses(&answered!(p.command("calm", "", None).unwrap())),
+            ["zz-calm: ok"]
+        );
     }
     // Restart brings a failed plugin back.
     let (_, job) = p.restart("trap");
-    p.loaded(job.unwrap().run());
+    answered!(p.loaded(job.unwrap().run()));
     assert_eq!(state(&p, "trap"), State::Active);
 }
 
@@ -525,6 +559,7 @@ fn actions_need_their_permissions() {
     let store = Store::open_in_memory().unwrap();
     let mut p = everything(&dir, &store, "");
     let fx = p.command("go", "", None).unwrap();
+    let fx = answered(&mut p, fx);
     let s = statuses(&fx);
     assert_eq!(
         s[0], "all: hi\u{FFFD}[31m",
@@ -565,6 +600,7 @@ fn granted_actions_go_through_and_background_events_cannot_take_the_keyboard() {
         r#""notify","compose","send_messages","storage","read_messages""#,
     );
     let fx = p.command("go", "", None).unwrap();
+    let fx = answered(&mut p, fx);
     assert!(fx.contains(&Effect::InsertText("typed".into())));
     assert!(fx.contains(&Effect::Notify {
         title: "t".into(),
@@ -594,6 +630,7 @@ fn granted_actions_go_through_and_background_events_cannot_take_the_keyboard() {
         mine: false,
     };
     let fx = p.message(chat, msg);
+    let fx = answered(&mut p, fx);
     assert!(
         !fx.iter()
             .any(|e| matches!(e, Effect::Form { .. } | Effect::InsertText(_))),
@@ -618,7 +655,9 @@ fn granted_actions_go_through_and_background_events_cannot_take_the_keyboard() {
             .filter(|e| matches!(e, Effect::SendMessage { .. }))
             .count()
     };
-    let total: usize = (0..10).map(|_| sent(&p.command("go", "", None).unwrap())).sum();
+    let total: usize = (0..10)
+        .map(|_| sent(&answered!(p.command("go", "", None).unwrap())))
+        .sum();
     assert_eq!(total + 2, SENDS_PER_MINUTE, "two were sent above");
 }
 
@@ -767,9 +806,8 @@ fn refresh(p: &mut Plugins, id: &str) -> (Vec<String>, Vec<LoadJob>) {
 
 /// Load what a refresh started.
 fn finish(p: &mut Plugins, jobs: Vec<LoadJob>) -> Vec<String> {
-    jobs.into_iter()
-        .flat_map(|j| statuses(&p.loaded(j.run())))
-        .collect()
+    let fx: Vec<Effect> = jobs.into_iter().flat_map(|j| p.loaded(j.run())).collect();
+    statuses(&answered(p, fx))
 }
 
 #[test]
@@ -796,7 +834,7 @@ fn changed_files_reload_a_running_plugin_without_ever_running_unapproved_code() 
         matches!(p.get("hot").unwrap().update(), Some(Update::Approval { new_permissions, .. }) if new_permissions.is_empty())
     );
     assert_eq!(
-        statuses(&p.deliver("hot", Event::Timer { id: "t".into() })),
+        statuses(&answered!(p.deliver("hot", Event::Timer { id: "t".into() }))),
         ["hot: v1"]
     );
     assert!(refresh(&mut p, "hot").0.is_empty(), "reported once");
@@ -804,7 +842,7 @@ fn changed_files_reload_a_running_plugin_without_ever_running_unapproved_code() 
     // Approved: loaded beside the old one, then swapped in.
     let job = p.approve_update("hot").unwrap();
     assert_eq!(state(&p, "hot"), State::Active, "still the old one while loading");
-    let s = statuses(&p.loaded(job.run()));
+    let s = statuses(&answered!(p.loaded(job.run())));
     assert_eq!(
         s,
         ["hot: v1", "reloaded hot 1", "hot: v2"],
@@ -865,7 +903,7 @@ fn changed_files_reload_a_running_plugin_without_ever_running_unapproved_code() 
         assert_eq!(state(&p, "hot"), State::Active);
         assert!(matches!(p.get("hot").unwrap().update(), Some(Update::Broken(b)) if b.contains(why)));
         assert_eq!(
-            statuses(&p.deliver("hot", Event::Timer { id: "t".into() })),
+            statuses(&answered!(p.deliver("hot", Event::Timer { id: "t".into() }))),
             ["hot: v3"]
         );
     }
@@ -900,7 +938,7 @@ fn a_failed_plugin_retries_with_new_files_and_plugins_come_and_go() {
     p.scan();
     enable(&mut p, "flaky");
     p.set_autoload("flaky", true).unwrap();
-    p.deliver("flaky", Event::Timer { id: "t".into() });
+    answered!(p.deliver("flaky", Event::Timer { id: "t".into() }));
     assert!(matches!(state(&p, "flaky"), State::Failed(_)));
     // Fixed and rebuilt: tried again by itself.
     std::fs::write(d.join("plugin.wasm"), says("fixed")).unwrap();
@@ -1084,7 +1122,7 @@ fn plugins_install_from_a_repository_and_run_only_once_enabled() {
     assert!(s[0].contains("approve the new version"), "{s:?}");
     let job = p.approve_update("fromgit").unwrap();
     assert_eq!(
-        statuses(&p.loaded(job.run())),
+        statuses(&answered!(p.loaded(job.run()))),
         ["fromgit: v1", "reloaded fromgit 1.1", "fromgit: v2"]
     );
     assert_eq!(
@@ -1492,4 +1530,224 @@ fn records_from_the_first_version_still_read() {
         !json.contains("git_ref") && json.contains(r#""track":{"branch":"main"}"#),
         "{json}"
     );
+}
+
+// -- slow plugins ----------------------------------------------------------------------
+
+/// A plugin that, from its second call on, calls `rune.log` `times` times
+/// before it answers `reply`: slow without burning much fuel (each host call
+/// costs about one fuel unit and tens of nanoseconds).
+fn logs_before_replying(reply: &str, times: u64) -> Vec<u8> {
+    let busy = format!(
+        "(local.set 0 (i32.const 0))
+         (loop $again
+            (call $log (i32.const 3) (i32.const 0) (i32.const 0))
+            (local.set 0 (i32.add (local.get 0) (i32.const 1)))
+            (br_if $again (i32.lt_u (local.get 0) (i32.const {times}))))"
+    );
+    wat_module(
+        reply,
+        1,
+        &busy,
+        "(i32.const 65536)",
+        r#"(import "rune" "log" (func $log (param i32 i32 i32)))"#,
+        "(memory (export \"memory\") 1)",
+    )
+}
+
+fn message_event() -> (ChatRef, MessageInfo) {
+    let chat = ChatRef {
+        mid: "c1".into(),
+        name: "C".into(),
+        kind: ChatKind::Group,
+    };
+    let message = MessageInfo {
+        id: "1".into(),
+        from: "u".into(),
+        from_name: "U".into(),
+        text: Some("x".into()),
+        summary: "x".into(),
+        time: 0,
+        mine: false,
+    };
+    (chat, message)
+}
+
+const READS_MESSAGES: &str = r#","permissions":["read_messages"]"#;
+
+#[test]
+fn fuel_does_not_bound_time_but_the_deadline_does() {
+    // Looping around a host call: 200 M fuel would take seconds.
+    let wasm = logs_before_replying(QUIET, u32::MAX as u64);
+    let budget = Budget {
+        fuel: 200_000_000,
+        time: Duration::from_millis(100),
+    };
+    let mut sandbox = Sandbox::load("busy", &wasm, Limits::default()).unwrap();
+    assert!(
+        sandbox.call(b"{}", budget).is_ok(),
+        "the first call answers at once"
+    );
+    let started = Instant::now();
+    let error = sandbox.call(b"{}", budget).unwrap_err();
+    let took = started.elapsed();
+    assert_eq!(error, "took too long (over 100 ms)");
+    assert!(took < Duration::from_millis(600), "stopped after {took:?}");
+    // Running out of fuel first still says so.
+    let mut sandbox = Sandbox::load("busy", &wasm, Limits::default()).unwrap();
+    sandbox.call(b"{}", budget).unwrap();
+    let little_fuel = Budget {
+        fuel: 1_000,
+        time: Duration::from_secs(5),
+    };
+    assert_eq!(
+        sandbox.call(b"{}", little_fuel).unwrap_err(),
+        "took too long (ran out of fuel)"
+    );
+}
+
+#[test]
+fn a_slow_plugin_holds_up_neither_the_caller_nor_other_plugins() {
+    let dir = TempDir::new("slow");
+    install(
+        &dir.0,
+        "slow",
+        READS_MESSAGES,
+        &logs_before_replying(QUIET, u32::MAX as u64),
+    );
+    install(
+        &dir.0,
+        "zz-calm",
+        r#","commands":[{"name":"calm","help":"x"}]"#,
+        &says("ok"),
+    );
+    let store = Store::open_in_memory().unwrap();
+    let slow_background = Budget {
+        fuel: u64::MAX / 2,
+        time: Duration::from_secs(2),
+    };
+    let mut p = Plugins::new(store, Some(dir.0.clone()), false, RESERVED).with_limits(Limits {
+        background: slow_background,
+        ..Limits::default()
+    });
+    p.scan();
+    enable(&mut p, "slow");
+    enable(&mut p, "zz-calm");
+    let (wake_sender, woken) = mpsc::channel();
+    p.on_reply(move || {
+        let _ = wake_sender.send(());
+    });
+
+    // Handing the slow plugin a message returns at once.
+    let (chat, message) = message_event();
+    let started = Instant::now();
+    assert!(p.message(chat, message).is_empty());
+    assert!(
+        started.elapsed() < Duration::from_millis(100),
+        "{:?}",
+        started.elapsed()
+    );
+
+    // The other plugin answers while the slow one is still busy.
+    assert!(p.command("calm", "", None).unwrap().is_empty());
+    woken
+        .recv_timeout(Duration::from_secs(1))
+        .expect("woken for the reply");
+    let fx = p.collect();
+    assert_eq!(statuses(&fx), ["zz-calm: ok"]);
+    assert_eq!(state(&p, "slow"), State::Active);
+    assert_eq!(
+        p.get("slow").unwrap().in_flight,
+        1,
+        "still working on the message"
+    );
+
+    // Then the slow one runs into its time limit and is stopped.
+    let fx = p.settle();
+    assert!(
+        matches!(state(&p, "slow"), State::Failed(why) if why == "took too long (over 2000 ms)"),
+        "{fx:?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(4));
+}
+
+#[test]
+fn background_events_get_a_smaller_budget_than_what_the_user_does() {
+    // About 35 M fuel per event: more than a background event may use, well
+    // within what a command may.
+    let spin = "(local.set 0 (i32.const 0))
+        (loop $again
+            (local.set 0 (i32.add (local.get 0) (i32.const 1)))
+            (br_if $again (i32.lt_u (local.get 0) (i32.const 5000000))))";
+    let dir = TempDir::new("budgets");
+    let extra = r#","permissions":["read_messages"],"commands":[{"name":"go","help":"x"}]"#;
+    install(
+        &dir.0,
+        "heavy",
+        extra,
+        &wat_plugin(r#"{"actions":[{"type":"status","text":"done"}]}"#, 1, spin),
+    );
+    let store = Store::open_in_memory().unwrap();
+    let mut p = Plugins::new(store, Some(dir.0.clone()), false, RESERVED);
+    p.scan();
+    enable(&mut p, "heavy");
+    assert_eq!(
+        statuses(&answered!(p.command("go", "", None).unwrap())),
+        ["heavy: done"]
+    );
+    let (chat, message) = message_event();
+    answered!(p.message(chat, message));
+    assert!(
+        matches!(state(&p, "heavy"), State::Failed(why) if why.contains("ran out of fuel")),
+        "{:?}",
+        state(&p, "heavy")
+    );
+}
+
+#[test]
+fn a_plugin_that_falls_behind_skips_background_events_and_stops_quickly() {
+    let dir = TempDir::new("behind");
+    install(
+        &dir.0,
+        "laggy",
+        READS_MESSAGES,
+        &logs_before_replying(QUIET, 300_000),
+    );
+    let store = Store::open_in_memory().unwrap();
+    let patient = Budget {
+        fuel: u64::MAX / 2,
+        time: Duration::from_secs(5),
+    };
+    let mut p = Plugins::new(store, Some(dir.0.clone()), false, RESERVED).with_limits(Limits {
+        background: patient,
+        ..Limits::default()
+    });
+    p.scan();
+    enable(&mut p, "laggy");
+    // How long one event takes here.
+    let started = Instant::now();
+    let (chat, message) = message_event();
+    answered!(p.message(chat, message));
+    let one_event = started.elapsed();
+    let mut fx = Vec::new();
+    for _ in 0..BACKGROUND_QUEUE + 10 {
+        let (chat, message) = message_event();
+        fx.extend(p.message(chat, message));
+    }
+    assert_eq!(p.get("laggy").unwrap().in_flight, BACKGROUND_QUEUE);
+    assert!(
+        matches!(&statuses(&fx)[..], [s] if s.contains("laggy: is busy")),
+        "said once: {fx:?}"
+    );
+    // Turning it off skips what is still queued: its `shutdown` runs next.
+    let started = Instant::now();
+    p.disable("laggy");
+    let took = started.elapsed();
+    // At most the event it was in the middle of and its `shutdown`, not
+    // the whole queue.
+    assert!(
+        took < one_event * 4 + Duration::from_millis(100),
+        "waited {took:?}; one event takes {one_event:?}"
+    );
+    assert_eq!(state(&p, "laggy"), State::Disabled);
 }

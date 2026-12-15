@@ -57,7 +57,7 @@ built on (each one is a single, narrow hook in the core):
 | Settings | `Prefs` in the store's `meta` table; Settings tabs | per-plugin settings declared in the manifest, edited on its page in Settings › Plugins, stored under `setting.plugin.<id>.config.*` |
 | Storage | `Store::get`/`set`/`values_with_prefix` | a small key/value store per plugin (`plugin.<id>.data.*`) |
 | Help | `keymap::help_lines` per context | plugin commands and keys listed on the help screens |
-| Main loop | `run`'s `select!` over keys, `AppEvent`s, ticks, retries | a branch for plugin timers; plugin loading off the UI thread (`AppEvent::PluginLoaded`) |
+| Main loop | `run`'s `select!` over keys, `AppEvent`s, ticks, retries | a branch for plugin timers; plugin loading off the UI thread (`AppEvent::PluginLoaded`); plugin replies from their own threads (`AppEvent::PluginReplies`) |
 
 Everything plugin-specific sits behind those hooks: the core calls
 `self.plugins.<event>(…)` and applies the returned effects; it holds no
@@ -71,8 +71,8 @@ processes, and WebAssembly. rune already embeds **wasmtime** (it runs LINE's
 requirement at once:
 
 - **Isolation.** A plugin owns only its linear memory. It cannot read files,
-  open sockets or touch rune's memory; a trap, an infinite loop (fuel runs
-  out) or a memory blow-up (capped) becomes an error value, never a crash.
+  open sockets or touch rune's memory; a trap, an infinite loop (fuel or
+  time runs out) or a memory blow-up (capped) becomes an error value, never a crash.
   Native libraries share the address space and any panic or bug takes rune
   down; external processes can do anything the user can.
 - **Enforceable permissions.** The module imports exactly one host function
@@ -87,11 +87,12 @@ requirement at once:
 ### Shape
 
 ```text
- core (main.rs)                 plugins/mod.rs (Plugins)               plugin (wasm)
- ───────────────                ─────────────────────────              ──────────────
- submit "/snip x"  ─command──▶  find owner, build Event  ──JSON──▶  handle(event)
- on_key Alt-s      ─key──────▶  call Sandbox (fuel, mem)              │
- on_operation msg  ─message──▶  ◀──────── JSON {actions:[…]} ─────────┘
+ core (main.rs)                 plugins/mod.rs (Plugins)        plugin's thread (Worker)
+ ───────────────                ─────────────────────────       ────────────────────────
+ submit "/snip x"  ─command──▶  find owner, build Event ─queue─▶ Sandbox::call(budget)
+ on_key Alt-s      ─key──────▶  (returns at once)                 │  wasm: handle(event)
+ on_operation msg  ─message──▶                                    │
+ AppEvent::PluginReplies ──collect──▶ ◀──── JSON {actions:[…]} ───┘
                                 check each action:
                                   permission? interactive? limits? sanitize
  apply_plugin_effects ◀─Effect─ storage + timers done here
@@ -99,11 +100,26 @@ requirement at once:
    insert text, send message
 ```
 
+Each running plugin's sandbox lives on a thread of its own, which handles
+that plugin's events one at a time, in the order they were sent. The core
+never waits for a plugin while it runs: an event is queued and the call
+returns; the reply wakes the event loop (`AppEvent::PluginReplies`), which
+collects it and applies the effects. A slow plugin therefore delays only its
+own answers. The one wait is when a plugin is stopped (disabled, restarted,
+reloaded, or rune quits): rune skips the events still queued for it, lets it
+finish the one it is running and gives it `shutdown`, waiting at most the
+interactive plus the background time limit (1.25 s), so what it stores is
+stored before the plugin is restarted or its data cleared.
+
+Because replies arrive a moment after the key that asked for them, a form
+from a plugin is not shown over a screen the user opened in the meantime
+(the status line says so); views already only open where nothing else is.
+
 - **Plugins** (`plugins/mod.rs`) owns discovery, lifecycle, approval,
   settings, storage, timers and permission checks. It knows nothing about the
   screen and is unit-tested without the app.
 - **Sandbox** (`plugins/runtime.rs`) runs one module: compile, link,
-  instantiate, call with a fuel budget, read the reply. Every failure,
+  instantiate, call with a budget of fuel and time, read the reply. Every failure,
   including a panic inside wasmtime, comes back as `Err`.
 - **plugin_ui** (`overlays/plugin_ui.rs`) is the app side: it builds events
   from app state (`ChatRef`, `MessageInfo`), applies `Effect`s to the screen
@@ -146,7 +162,7 @@ discovered ─┬─ Invalid / Incompatible                  never run; its page
    its view. Quitting rune sends `shutdown` to every plugin.
 6. **Unloading** is dropping the wasmtime `Store`: all of the plugin's
    memory goes with it.
-7. **Errors.** A trap, running out of fuel, a pointer outside its memory, a
+7. **Errors.** A trap, running out of fuel or time, a pointer outside its memory, a
    reply that is not JSON or too big: the plugin is stopped and marked
    *Failed* (with the reason, on its page and the status line); the rest of
    rune, and other plugins, carry on. *Restart* on its page reloads it from
@@ -322,8 +338,16 @@ went ("/snip comes from the plugin Snippets, which is off").
 - **Terminal safety.** Every string a plugin sends is stripped of control
   characters before it is drawn or passed on, so a plugin cannot emit terminal
   escape sequences; lengths are capped.
-- **Resource limits** (per plugin): 200 M fuel units per event (roughly
-  instructions: an endless loop is stopped after about 0.1 s), 64 MiB memory,
+- **Resource limits** (per plugin). Per event, fuel (roughly, instructions)
+  and wall-clock time, whichever runs out first: 200 M fuel and 1 s for what
+  the user does (a command, a key, a key in its view, a form) and for
+  starting up (`init`); 20 M fuel and 0.25 s for background events
+  (messages, timers, a chat opened, a settings change, `shutdown`). Fuel
+  alone does not bound time (a loop around `rune.log` burns 200 M fuel in
+  about 5 s), so the time limit is enforced too, with wasmtime's epoch
+  interruption. At most 32 background events wait for a plugin that has not
+  caught up; more are skipped (the status line says so once) until it has.
+  Also: 64 MiB memory,
   1 MiB reply, 16 MiB module, 64 actions per reply, 2000 view lines, 16 timers
   (1 s – 7 days), 5 sent messages a minute, storage of 256 keys × 16 KiB, 200
   log lines per event.
@@ -517,7 +541,11 @@ written directly in the WebAssembly text format.
   modules (invalid, unknown import, missing export, too much memory, a start
   function that loops, a trap in `init`), plugins that misbehave later (trap,
   endless loop, wild pointer, huge reply, non-JSON, memory growth) while others
-  keep working, permission checks, background events vs. the keyboard, the send
+  keep working, slow plugins (the time limit when fuel would last seconds, the
+  caller and other plugins not held up, a smaller background budget, a plugin
+  that falls behind skipping events and stopping without working through its
+  queue, a late form not covering another screen), permission checks,
+  background events vs. the keyboard, the send
   rate limit, timers, reserved commands, settings validation and fallback,
   forgetting removed plugins, text sanitising, hot reload (approval of a
   changed module beside the running one, automatic loading only with the same
