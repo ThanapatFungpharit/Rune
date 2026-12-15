@@ -27,6 +27,7 @@ cargo test --features tui plugins::            # plugin host: discovery, lifecyc
 scripts/plugin.sh build plugins/snippets       # rebuild snippets.wasm (host tests use it; needs wasm32-unknown-unknown)
 make install [PREFIX=~/.local] [DESTDIR=]      # rune-tui + man page + desktop entry + icon (packaging/); make uninstall
 make dist                                      # scripts/dist.sh: dist/rune-tui-<target>.tar.gz + .sha256 (stripped)
+make check                                     # all of the above checks: fmt, clippy, every crate's tests
 ./install.sh --archive dist/rune-tui-<target>.tar.gz --prefix /tmp/p   # the prebuilt installer, offline; --uninstall
 ```
 
@@ -331,7 +332,7 @@ cargo workspace; its prebuilt `snippets.wasm` is checked in for the host tests.
 
 ## Repo notes
 
-- Own git repo (`origin` = private GitHub `ThanapatFungpharit/Rune`); commit or push only when asked.
+- Own git repo (`origin` = public GitHub `ThanapatFungpharit/Rune`); commit or push only when asked.
   `ltsm.wasm` must never enter history (it was purged with `git filter-repo`).
 - `session.json` holds tokens and private keys (written 0600, gitignored);
   the TUI's `session.db` holds decrypted messages (0600, gitignored).
