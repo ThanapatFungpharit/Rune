@@ -1,0 +1,148 @@
+# Checks every push to main and every pull request: formatting, clippy (zero
+# warnings, as CLAUDE.md asks) and the tests of rune and of the crates its
+# commands do not build (plugin-sdk, plugins/snippets, the vendored crossterm
+# patch). The #[ignore]d tests need a real LINE session and are never run here.
+#
+# Most of rune's tests run LINE's ltsm.wasm, which is never committed. To run
+# them here, set the repository secret RUNE_LTSM_URL to an https address CI can
+# download your copy from: it is checked against the SHA-256 rune accepts
+# (src/ltsm/locate.rs) and put in assets/. Without the secret (and in pull
+# requests from forks, which get no secrets) those tests are only compiled, and
+# the run says so with a warning.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  # A new push to a pull request replaces its running checks; pushes to main all finish.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fmt:
+    name: rustfmt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: cargo fmt --check
+        run: |
+          cargo fmt --check
+          (cd plugin-sdk && cargo fmt --check)
+          (cd plugins/snippets && cargo fmt --check)
+
+  rune:
+    name: rune (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # The platforms release.yml ships; macOS and Windows have their own code
+        # paths (src/dirs.rs, file permissions, signals, clipboard).
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    env:
+      # Windows: aws-lc-sys uses its prebuilt assembly objects instead of needing NASM.
+      AWS_LC_SYS_PREBUILT_NASM: "1"
+    steps:
+      # Windows runners check out with CRLF line endings; vendor/crossterm's files are CRLF on purpose.
+      - name: Keep line endings as committed
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy
+        run: cargo clippy --locked --all-targets --features tui -- -D warnings
+
+      - name: Fetch ltsm.wasm
+        id: ltsm
+        shell: bash
+        env:
+          RUNE_LTSM_URL: ${{ secrets.RUNE_LTSM_URL }}
+        run: |
+          if [ -z "$RUNE_LTSM_URL" ]; then
+            echo "found=false" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          mkdir -p assets
+          curl --fail --silent --show-error --location --proto '=https' --retry 3 \
+            -o assets/ltsm.wasm "$RUNE_LTSM_URL"
+          want=$(sed -n 's/^pub const LTSM_SHA256: &str = "\([0-9a-f]*\)";/\1/p' src/ltsm/locate.rs)
+          if command -v sha256sum >/dev/null; then
+            got=$(sha256sum assets/ltsm.wasm | cut -d' ' -f1)
+          else
+            got=$(shasum -a 256 assets/ltsm.wasm | cut -d' ' -f1)
+          fi
+          if [ -z "$want" ] || [ "$got" != "$want" ]; then
+            echo "::error::the file at RUNE_LTSM_URL has SHA-256 $got, rune accepts ${want:-?} (src/ltsm/locate.rs)"
+            exit 1
+          fi
+          echo "found=true" >>"$GITHUB_OUTPUT"
+
+      - name: Test
+        if: steps.ltsm.outputs.found == 'true'
+        run: cargo test --locked --features tui
+
+      - name: Build the tests (no ltsm.wasm to run them)
+        if: steps.ltsm.outputs.found != 'true'
+        shell: bash
+        run: |
+          echo "::warning::rune's tests were compiled but not run: they need ltsm.wasm (set the RUNE_LTSM_URL secret, see ci.yml)"
+          cargo test --locked --features tui --no-run
+
+  crates:
+    name: plugin-sdk, snippets, crossterm patch
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            plugin-sdk
+            plugins/snippets
+            vendor/crossterm -> ../../target/vendor
+
+      - name: plugin-sdk
+        working-directory: plugin-sdk
+        run: |
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+
+      - name: plugins/snippets
+        working-directory: plugins/snippets
+        run: |
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+          # The plugin's real target (the checked-in snippets.wasm is not rebuilt here:
+          # builds are not byte-for-byte reproducible across machines).
+          cargo build --locked --release --target wasm32-unknown-unknown
+
+      - name: crossterm patch (modifyOtherKeys)
+        working-directory: vendor/crossterm
+        run: cargo test --lib --features event-stream --target-dir ../../target/vendor modify_other_keys
