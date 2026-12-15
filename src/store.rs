@@ -40,7 +40,7 @@ use crate::error::{Error, Result};
 use crate::models::{Contact, Message, Operation, ReactionKind, apply_reaction, content_type};
 use crate::ops::{OpEvent, message_id_cmp};
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -157,6 +157,78 @@ CREATE TABLE IF NOT EXISTS pinned_chats (
 );
 ";
 
+/// Which rows of `messages` (as `{row}`: `new`, `old` or `messages`) are in
+/// the search index: text messages, decrypted and not unsent, whose id is a
+/// plain positive number (LINE's always are). The index is keyed by that
+/// number, which a `VACUUM` cannot renumber as it can `rowid`s.
+fn searchable(row: &str) -> String {
+    format!(
+        "({row}.content_type = {text} AND {row}.unsent = 0 AND {row}.e2ee_error IS NULL
+          AND {row}.id_num > 0 AND {row}.id = CAST({row}.id_num AS TEXT)
+          AND json_extract({row}.json, '$.text') IS NOT NULL)",
+        text = content_type::TEXT
+    )
+}
+
+/// The trigger that takes a deleted message out of the search index. It is
+/// left out while a whole wipe empties the index at once (`wipe_messages`).
+fn search_remove_trigger() -> String {
+    format!(
+        "CREATE TRIGGER IF NOT EXISTS message_search_remove AFTER DELETE ON messages
+         WHEN {old} BEGIN
+             INSERT INTO message_search (message_search, rowid, text)
+             VALUES ('delete', old.id_num, json_extract(old.json, '$.text'));
+         END;",
+        old = searchable("old")
+    )
+}
+
+/// The search index (schema 4): an FTS5 trigram index over the text of the
+/// searchable messages, so a substring search reads only the messages that
+/// contain it. Trigrams keep `str::contains` semantics (and work for Thai,
+/// which has no spaces between words). It stores no copy of the text: its
+/// content is the `message_search_source` view, and triggers keep it in
+/// step with every write to `messages`. `secure-delete` removes a deleted
+/// message's entries from the index at once instead of leaving them until a
+/// merge, so with the `secure_delete` pragma no copy of its text is left.
+fn search_schema() -> String {
+    let (new, old) = (searchable("new"), searchable("old"));
+    format!(
+        "CREATE VIEW IF NOT EXISTS message_search_source AS
+             SELECT id_num, json_extract(json, '$.text') AS text FROM messages WHERE {source};
+         CREATE VIRTUAL TABLE IF NOT EXISTS message_search USING fts5 (
+             text, content = 'message_search_source', content_rowid = 'id_num', tokenize = 'trigram'
+         );
+         INSERT INTO message_search (message_search, rank) VALUES ('secure-delete', 1);
+         CREATE TRIGGER IF NOT EXISTS message_search_add AFTER INSERT ON messages
+         WHEN {new} BEGIN
+             INSERT INTO message_search (rowid, text) VALUES (new.id_num, json_extract(new.json, '$.text'));
+         END;
+         {remove}
+         CREATE TRIGGER IF NOT EXISTS message_search_change AFTER UPDATE ON messages
+         WHEN {old} IS NOT {new} OR old.id_num IS NOT new.id_num
+             OR json_extract(old.json, '$.text') IS NOT json_extract(new.json, '$.text')
+         BEGIN
+             INSERT INTO message_search (message_search, rowid, text)
+                 SELECT 'delete', old.id_num, json_extract(old.json, '$.text') WHERE {old};
+             INSERT INTO message_search (rowid, text)
+                 SELECT new.id_num, json_extract(new.json, '$.text') WHERE {new};
+         END;",
+        source = searchable("messages"),
+        remove = search_remove_trigger(),
+    )
+}
+
+/// Search queries shorter than this (in characters) cannot use the trigram
+/// index and scan the chat's messages instead.
+const SEARCH_INDEX_MIN_CHARS: usize = 3;
+
+/// A query found in at least this many messages (in all chats) is searched
+/// by scanning the chat too: reading every match through the index and
+/// sorting them would cost more than a scan, which stops at the newest
+/// `limit` matches (quickly, unless the query is rare in this chat).
+const SEARCH_INDEX_MAX_MATCHES: i64 = 2000;
+
 /// The pin profile created for an account that has none.
 pub const DEFAULT_PIN_PROFILE: &str = "Default";
 
@@ -254,9 +326,10 @@ impl std::fmt::Debug for Store {
     }
 }
 
-/// Everything cached for the bound account (pins and settings are not).
+/// Everything cached for the bound account (pins and settings are not),
+/// apart from the messages (`Store::wipe_messages`).
 const ACCOUNT_DATA_WIPE: &str = "
-    DELETE FROM chats; DELETE FROM messages; DELETE FROM contacts; DELETE FROM read_marks; DELETE FROM read_log;
+    DELETE FROM chats; DELETE FROM contacts; DELETE FROM read_marks; DELETE FROM read_log;
     DELETE FROM users; DELETE FROM pending_receipts; DELETE FROM images;
     DELETE FROM meta WHERE key = 'stream_rev' OR key LIKE 'cache.%';";
 
@@ -363,6 +436,12 @@ impl Store {
             }
             Some(2) => Self::migrate_v2(&tx).map_err(db_err)?,
             _ => tx.execute_batch(PINNED_SCHEMA).map_err(db_err)?,
+        }
+        tx.execute_batch(&search_schema()).map_err(db_err)?;
+        if version.is_some_and(|v| v < 4) {
+            // Schema 3 → 4: index the messages stored before the index existed.
+            tx.execute_batch("INSERT INTO message_search (message_search) VALUES ('rebuild');")
+                .map_err(db_err)?;
         }
         // Left over from the removed chat-export import: imported messages had
         // negative ids (real ones never do).
@@ -645,6 +724,7 @@ impl Store {
             .map_err(db_err)?;
         let switched = old_owner.as_deref().is_some_and(|owner| owner != my_mid);
         if switched {
+            Self::wipe_messages(&tx).map_err(db_err)?;
             tx.execute_batch(ACCOUNT_DATA_WIPE).map_err(db_err)?;
         }
         let now = now_ms();
@@ -680,12 +760,26 @@ impl Store {
         self.with(|c| {
             let tx = c.transaction()?;
             let pin_profile = Self::current_pin_profile(&tx)?;
+            Self::wipe_messages(&tx)?;
             tx.execute_batch(ACCOUNT_DATA_WIPE)?;
             tx.execute("DELETE FROM pinned_chats WHERE pin_profile = ?1", [pin_profile])?;
             tx.commit()?;
             Self::flush_deleted(c);
             Ok(())
         })
+    }
+
+    /// Delete every stored message and empty the search index at once, rather
+    /// than message by message through the index's delete trigger (which is
+    /// put back afterwards; in the caller's transaction, so all or nothing).
+    fn wipe_messages(c: &Connection) -> rusqlite::Result<()> {
+        c.execute_batch(&format!(
+            "DROP TRIGGER IF EXISTS message_search_remove;
+             DELETE FROM messages;
+             INSERT INTO message_search (message_search) VALUES ('delete-all');
+             {}",
+            search_remove_trigger()
+        ))
     }
 
     /// Move committed changes from the write-ahead log into the database and
@@ -1407,31 +1501,98 @@ impl Store {
     /// The text messages of `chat` whose text contains `query` (trimmed;
     /// letters compared without case, as `str::to_lowercase` folds them),
     /// newest first, at most `limit`. Unsent and undecryptable ones are left
-    /// out. Only the text of each candidate is read until one matches.
+    /// out. A query of 3 characters or more that is not very common is
+    /// looked up in the trigram index, so only messages containing it are
+    /// read; others scan the chat's text messages newest first until
+    /// `limit` match (as all searches did before the index).
     pub fn search_messages(&self, chat: &str, query: &str, limit: usize) -> Result<Vec<StoredMessage>> {
         let needle = query.trim().to_lowercase();
         if needle.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
         let rows = self.with(|c| {
-            let mut st = c.prepare(
-                "SELECT json_extract(json, '$.text'), json, e2ee_error, unsent FROM messages
-                 WHERE chat = ?1 AND content_type = ?2 AND unsent = 0 AND e2ee_error IS NULL
-                 ORDER BY time DESC, id_num DESC",
-            )?;
-            let mut rows = st.query(params![chat, content_type::TEXT])?;
-            let mut found = Vec::new();
-            while found.len() < limit
-                && let Some(r) = rows.next()?
+            if needle.chars().count() >= SEARCH_INDEX_MIN_CHARS
+                && Self::index_matches(c, &needle)? < SEARCH_INDEX_MAX_MATCHES
             {
-                let text: Option<String> = r.get(0)?;
-                if text.is_some_and(|t| t.to_lowercase().contains(&needle)) {
-                    found.push((r.get(1)?, r.get(2)?, r.get(3)?));
-                }
+                Self::search_indexed(c, chat, &needle, limit)
+            } else {
+                Self::search_by_scan(c, chat, &needle, limit)
             }
-            Ok(found)
         })?;
         Self::decode(rows)
+    }
+
+    /// The first `limit` rows whose text (column 0) contains `needle`; the
+    /// rest of each row is (json, e2ee_error, unsent).
+    fn first_matches(
+        mut rows: rusqlite::Rows,
+        needle: &str,
+        limit: usize,
+    ) -> rusqlite::Result<Vec<(String, Option<String>, bool)>> {
+        let mut found = Vec::new();
+        while found.len() < limit
+            && let Some(r) = rows.next()?
+        {
+            let text: Option<String> = r.get(0)?;
+            if text.is_some_and(|t| t.to_lowercase().contains(needle)) {
+                found.push((r.get(1)?, r.get(2)?, r.get(3)?));
+            }
+        }
+        Ok(found)
+    }
+
+    /// The FTS5 phrase that matches messages containing `needle`: with the
+    /// trigram tokenizer, a phrase is a substring (quotes are text, not syntax).
+    fn search_phrase(needle: &str) -> String {
+        format!("\"{}\"", needle.replace('"', "\"\""))
+    }
+
+    /// How many messages (in all chats) the index finds for `needle`,
+    /// counted up to `SEARCH_INDEX_MAX_MATCHES`.
+    fn index_matches(c: &Connection, needle: &str) -> rusqlite::Result<i64> {
+        c.prepare_cached(
+            "SELECT count(*) FROM (SELECT rowid FROM message_search WHERE message_search MATCH ?1 LIMIT ?2)",
+        )?
+        .query_row(
+            params![Self::search_phrase(needle), SEARCH_INDEX_MAX_MATCHES],
+            |r| r.get(0),
+        )
+    }
+
+    /// Search through the trigram index. Its matches are checked again with
+    /// `str::to_lowercase`, so case folding is exactly the scan's.
+    fn search_indexed(
+        c: &Connection,
+        chat: &str,
+        needle: &str,
+        limit: usize,
+    ) -> rusqlite::Result<Vec<(String, Option<String>, bool)>> {
+        // CROSS JOIN keeps the index as the outer loop: each match is looked
+        // up by its id, instead of every message of the chat being tried.
+        let mut statement = c.prepare_cached(
+            "SELECT json_extract(m.json, '$.text'), m.json, m.e2ee_error, m.unsent
+             FROM message_search s CROSS JOIN messages m ON m.id = CAST(s.rowid AS TEXT)
+             WHERE message_search MATCH ?1 AND m.chat = ?2
+             ORDER BY m.time DESC, m.id_num DESC",
+        )?;
+        let rows = statement.query(params![Self::search_phrase(needle), chat])?;
+        Self::first_matches(rows, needle, limit)
+    }
+
+    /// Search by reading the chat's text messages, newest first.
+    fn search_by_scan(
+        c: &Connection,
+        chat: &str,
+        needle: &str,
+        limit: usize,
+    ) -> rusqlite::Result<Vec<(String, Option<String>, bool)>> {
+        let mut statement = c.prepare_cached(
+            "SELECT json_extract(json, '$.text'), json, e2ee_error, unsent FROM messages
+             WHERE chat = ?1 AND content_type = ?2 AND unsent = 0 AND e2ee_error IS NULL
+             ORDER BY time DESC, id_num DESC",
+        )?;
+        let rows = statement.query(params![chat, content_type::TEXT])?;
+        Self::first_matches(rows, needle, limit)
     }
 
     /// The album posts of `chat` (content type 16, `serviceType` `AB`),
@@ -2021,6 +2182,340 @@ mod tests {
         assert_eq!(ids("café", 10), ["50"], "unsent ones drop out");
     }
 
+    /// The search index holds exactly the searchable messages (FTS5 checks
+    /// itself against its content view).
+    fn assert_search_index_in_step(s: &Store) {
+        s.with(|c| {
+            c.execute(
+                "INSERT INTO message_search (message_search, rank) VALUES ('integrity-check', 1)",
+                [],
+            )
+        })
+        .expect("search index out of step with the messages");
+    }
+
+    fn indexed_ids(s: &Store) -> Vec<i64> {
+        s.with(|c| {
+            let mut st = c.prepare("SELECT rowid FROM message_search ORDER BY rowid")?;
+            st.query_map([], |r| r.get(0))?.collect()
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn search_index_follows_every_change_to_the_messages() {
+        let s = Store::open_in_memory().unwrap();
+        s.bind_account("Ume").unwrap();
+        let search = |q: &str| -> Vec<String> {
+            s.search_messages("Cg", q, 10)
+                .unwrap()
+                .into_iter()
+                .map(|m| m.message.id)
+                .collect()
+        };
+        s.put_messages(
+            "Cg",
+            &[
+                msg("1", "Ua", "Cg", 10, "lunch at noon"),
+                msg("2", "Ua", "Cg", 20, "second lunch"),
+                msg("3", "Ua", "Cg", 30, "sealed"),
+            ],
+            None,
+        )
+        .unwrap();
+        // Sealed until decrypted: not searchable, then searchable.
+        let mut sealed = msg("4", "Ub", "Cg", 40, "");
+        sealed.text = None;
+        s.put_message("Cg", &sealed, Some("no key")).unwrap();
+        assert_search_index_in_step(&s);
+        assert_eq!(indexed_ids(&s), [1, 2, 3]);
+        s.put_message("Cg", &msg("4", "Ub", "Cg", 40, "late lunch"), None)
+            .unwrap();
+        assert_eq!(search("lunch"), ["4", "2", "1"]);
+        // A re-fetched copy with new text replaces the indexed text.
+        s.put_message("Cg", &msg("2", "Ua", "Cg", 20, "second dinner"), None)
+            .unwrap();
+        assert_eq!(search("lunch"), ["4", "1"]);
+        assert_eq!(search("dinner"), ["2"]);
+        // A reaction rewrites the JSON but not the text.
+        s.set_reaction("1", "Ub", Some(ReactionKind::Predefined(2)), 50)
+            .unwrap();
+        assert_eq!(search("lunch"), ["4", "1"]);
+        assert_search_index_in_step(&s);
+        s.mark_unsent("4").unwrap();
+        assert_eq!(search("lunch"), ["1"]);
+        assert_eq!(indexed_ids(&s), [1, 2, 3]);
+        s.put_message("Cother", &msg("9", "Ua", "Cother", 90, "lunch elsewhere"), None)
+            .unwrap();
+        s.clear_messages("Cg").unwrap();
+        assert_eq!(indexed_ids(&s), [9]);
+        s.put_message("Cg", &msg("5", "Ua", "Cg", 50, "lunch again"), None)
+            .unwrap();
+        s.delete_chat("Cg").unwrap();
+        assert_eq!(indexed_ids(&s), [9]);
+        assert_search_index_in_step(&s);
+        s.put_message("Cg", &msg("6", "Ua", "Cg", 60, "lunch once more"), None)
+            .unwrap();
+        s.clear().unwrap();
+        assert!(indexed_ids(&s).is_empty());
+        assert_search_index_in_step(&s);
+        // The delete trigger is back after a wipe.
+        s.put_message("Cg", &msg("7", "Ua", "Cg", 70, "lunch"), None)
+            .unwrap();
+        s.clear_messages("Cg").unwrap();
+        assert!(indexed_ids(&s).is_empty());
+        s.put_message("Cg", &msg("8", "Ua", "Cg", 80, "lunch"), None)
+            .unwrap();
+        assert!(s.bind_account("Uother").unwrap());
+        assert!(indexed_ids(&s).is_empty());
+        assert_search_index_in_step(&s);
+    }
+
+    #[test]
+    fn search_handles_short_queries_quotes_and_odd_ids() {
+        let s = Store::open_in_memory().unwrap();
+        s.put_messages(
+            "Cg",
+            &[
+                msg("1", "Ua", "Cg", 10, "say \"hi\" OR NOT"),
+                msg("2", "Ua", "Cg", 20, "ok"),
+                // Not a plain number: kept out of the index, as are its matches.
+                msg("local-3", "Ua", "Cg", 30, "say hi"),
+            ],
+            None,
+        )
+        .unwrap();
+        assert_search_index_in_step(&s);
+        let ids = |q: &str| -> Vec<String> {
+            s.search_messages("Cg", q, 10)
+                .unwrap()
+                .into_iter()
+                .map(|m| m.message.id)
+                .collect()
+        };
+        assert_eq!(ids("\"hi\""), ["1"], "quotes are text, not FTS syntax");
+        assert_eq!(ids("or not"), ["1"], "operators are text too");
+        assert_eq!(ids("OK"), ["2"], "short queries scan");
+        assert_eq!(ids("hi"), ["local-3", "1"]);
+        assert!(ids("*").is_empty() && ids("say *").is_empty());
+    }
+
+    #[test]
+    fn opening_a_schema_3_store_indexes_its_messages() {
+        let path = temp_db("v3");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        conn.execute_batch(PINNED_SCHEMA).unwrap();
+        conn.execute_batch("INSERT INTO meta (key, value) VALUES ('schema', '3');")
+            .unwrap();
+        for (id, text) in [("1", "ไปกินข้าวที่ร้านกาแฟ"), ("2", "coffee later?")]
+        {
+            conn.execute(
+                "INSERT INTO messages (id, id_num, chat, sender, time, content_type, json)
+                 VALUES (?1, ?2, 'Cg', 'Ua', ?2, 0, ?3)",
+                params![
+                    id,
+                    id_num(id),
+                    serde_json::to_string(&msg(id, "Ua", "Cg", id_num(id), text)).unwrap()
+                ],
+            )
+            .unwrap();
+        }
+        drop(conn);
+        let s = Store::open(&path).unwrap();
+        assert_search_index_in_step(&s);
+        assert_eq!(indexed_ids(&s), [1, 2]);
+        let found = s.search_messages("Cg", "กาแฟ", 10).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].message.id, "1");
+        assert_eq!(s.get("schema").unwrap().as_deref(), Some("4"));
+        drop(s);
+        // Opening again does not rebuild or duplicate anything.
+        let s = Store::open(&path).unwrap();
+        assert_eq!(indexed_ids(&s), [1, 2]);
+        assert_search_index_in_step(&s);
+        drop(s);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    #[test]
+    fn deleted_text_leaves_the_search_index_file() {
+        let path = temp_db("search-wipe");
+        let s = Store::open(&path).unwrap();
+        s.bind_account("Ume").unwrap();
+        // "qzx" is a trigram no other text here has; FTS5 stores it whole.
+        let file_has = |needle: &[u8]| {
+            [path.clone(), PathBuf::from(format!("{}-wal", path.display()))]
+                .iter()
+                .map(|p| std::fs::read(p).unwrap_or_default())
+                .any(|bytes| bytes.windows(needle.len()).any(|w| w == needle))
+        };
+        let msgs: Vec<Message> = (1..=50)
+            .map(|i| msg(&i.to_string(), "Ua", "Ua", i, &format!("plain words {i}")))
+            .collect();
+        s.put_messages("Ua", &msgs, None).unwrap();
+        s.put_message("Ub", &msg("99", "Ub", "Ume", 99, "qzxv"), None)
+            .unwrap();
+        assert!(file_has(b"qzx"), "the check below would prove nothing");
+        s.delete_chat("Ub").unwrap();
+        s.with(|c| {
+            Store::flush_deleted(c);
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            !file_has(b"qzx"),
+            "a deleted message's trigrams are still in the file"
+        );
+        s.put_message("Ub", &msg("100", "Ub", "Ume", 100, "qzxv"), None)
+            .unwrap();
+        assert!(file_has(b"qzx"));
+        s.clear().unwrap();
+        assert!(!file_has(b"qzx"), "cleared trigrams are still in the file");
+        drop(s);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    /// Search speed with and without the index: `cargo test --release --lib
+    /// search_speed -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "benchmark"]
+    fn search_speed() {
+        let path = temp_db("search-speed");
+        let s = Store::open(&path).unwrap();
+        let words = [
+            "lunch",
+            "meeting",
+            "tomorrow",
+            "ok",
+            "see you",
+            "ไปกินข้าว",
+            "ที่ร้าน",
+            "กาแฟ",
+            "photo",
+            "haha",
+        ];
+        let chats = ["Cbig", "Cother1", "Cother2", "Cother3"];
+        let per_chat = 50_000;
+        let fill = |store: &Store| {
+            let started = std::time::Instant::now();
+            let mut next_id = 1_000_000_000_000_000_000i64;
+            for chat in chats {
+                let msgs: Vec<Message> = (0..per_chat)
+                    .map(|i| {
+                        next_id += 1;
+                        let elsewhere = if chat == "Cbig" { "" } else { " brunch" };
+                        let text = format!(
+                            "{} {} {} #{i}{elsewhere}",
+                            words[i % words.len()],
+                            words[(i * 7 + 3) % words.len()],
+                            words[(i * 13 + 5) % words.len()]
+                        );
+                        msg(&next_id.to_string(), "Ua", chat, next_id, &text)
+                    })
+                    .collect();
+                for batch in msgs.chunks(500) {
+                    store.put_messages(chat, batch, None).unwrap();
+                }
+            }
+            started.elapsed()
+        };
+        let unindexed_path = temp_db("search-speed-unindexed");
+        let unindexed = Store::open(&unindexed_path).unwrap();
+        unindexed
+            .with(|c| {
+                c.execute_batch(
+                    "DROP TRIGGER message_search_add; DROP TRIGGER message_search_remove;
+                     DROP TRIGGER message_search_change;",
+                )
+            })
+            .unwrap();
+        let unindexed_insert_time = fill(&unindexed);
+        // What opening an existing (schema 3) store with this many messages costs.
+        let started = std::time::Instant::now();
+        unindexed
+            .with(|c| c.execute_batch("INSERT INTO message_search (message_search) VALUES ('rebuild');"))
+            .unwrap();
+        println!(
+            "indexing them all (the schema 4 migration) took {:.2?}",
+            started.elapsed()
+        );
+        drop(unindexed);
+        let insert_time = fill(&s);
+        println!("stored without the index in {unindexed_insert_time:.2?}");
+        // A rare word, near the start of the big chat.
+        s.put_message(
+            "Cbig",
+            &msg("1000000000000000005", "Ua", "Cbig", 5, "the zebra crossing"),
+            None,
+        )
+        .unwrap();
+        let time = |label: &str, f: &dyn Fn() -> usize| {
+            f();
+            let runs = 20;
+            let started = std::time::Instant::now();
+            let mut hits = 0;
+            for _ in 0..runs {
+                hits = f();
+            }
+            let per_run = started.elapsed() / runs;
+            println!("{label:<34} {per_run:>12.2?}  ({hits} hits)");
+        };
+        println!(
+            "{} messages in {} chats, stored in {insert_time:.2?}",
+            per_chat * chats.len(),
+            chats.len()
+        );
+        for query in [
+            "zebra",
+            "nothing like this",
+            "lunch",
+            "brunch",
+            "กาแฟ",
+            "see you tomorrow",
+        ] {
+            let needle = query.to_lowercase();
+            time(&format!("before (scan)  {query}"), &|| {
+                s.with(|c| Store::search_by_scan(c, "Cbig", &needle, 200))
+                    .unwrap()
+                    .len()
+            });
+            time(&format!("after          {query}"), &|| {
+                s.search_messages("Cbig", query, 200).unwrap().len()
+            });
+        }
+        let size = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+        s.with(|c| {
+            Store::flush_deleted(c);
+            Ok(())
+        })
+        .unwrap();
+        let index_bytes: i64 = s
+            .with(|c| {
+                c.query_row(
+                    "SELECT COALESCE(SUM(LENGTH(block)), 0) FROM message_search_data",
+                    [],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap();
+        println!(
+            "database {} MB, of which index data {} MB",
+            size(&path) / 1_000_000,
+            index_bytes / 1_000_000
+        );
+        drop(s);
+        for db in [&path, &unindexed_path] {
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
+            }
+        }
+    }
+
     #[test]
     fn messages_from_joins_a_stored_message_to_the_loaded_history() {
         let s = Store::open_in_memory().unwrap();
@@ -2152,7 +2647,7 @@ mod tests {
         drop(conn);
 
         let s = Store::open(&path).unwrap();
-        assert_eq!(s.get("schema").unwrap().as_deref(), Some("3"));
+        assert_eq!(s.get("schema").unwrap().as_deref(), Some("4"));
         assert_eq!(s.pinned_chats().unwrap(), ["Ua", "Ub"]);
         assert_eq!(s.profile().unwrap().mid, "Ulegacy");
         let lists = s.pin_profiles().unwrap();
@@ -2294,7 +2789,7 @@ mod tests {
         drop(conn);
 
         let s = Store::open(&path).unwrap();
-        assert_eq!(s.get("schema").unwrap().as_deref(), Some("3"));
+        assert_eq!(s.get("schema").unwrap().as_deref(), Some("4"));
         assert_eq!(s.pinned_chats().unwrap(), ["Cy", "Cx"], "order is kept");
         assert_eq!(s.pinned_chats_of("UB").unwrap(), ["Cz"]);
         assert_eq!(s.pinned_chats_of("").unwrap(), ["Cu"]);

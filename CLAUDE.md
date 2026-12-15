@@ -174,6 +174,13 @@ stores account names and last-use times. Pins live in named pin lists (`pin_prof
 exactly one `active`, and the
 pin methods act on the bound account's active list; pins are ordered per list.
 Account profiles and pin lists are separate concepts.
+`message_search` (schema 4) is an FTS5 `trigram` index over searchable text messages (decrypted, not unsent,
+plain numeric id — its rowid is `id_num`, which `VACUUM` cannot renumber), external content (the
+`message_search_source` view, so no copy of the text), kept in step by triggers on `messages` (a test runs
+FTS5's `integrity-check`) with `secure-delete` on; `wipe_messages` empties it with `delete-all` while its
+delete trigger is dropped. `search_messages` uses it for queries of ≥ 3 characters found in < 2000 messages,
+else scans the chat newest first; matches are re-checked with `str::to_lowercase`. Benchmark:
+`cargo test --release --features tui --lib search_speed -- --ignored --nocapture`.
 `apply(op)` folds an operation in and advances
 the stream position (never backwards) in one transaction: internal `*_in(&Connection, …)` helpers
 let it combine the per-table writes. Writes are idempotent by message id. Store calls block (SQLite, one shared connection): code inside a tokio task goes through
