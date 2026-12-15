@@ -144,7 +144,8 @@ jobs:
 
       - name: Test
         if: steps.ltsm.outputs.found == 'true'
-        run: cargo test --locked --features tui
+        # --no-fail-fast: one failing test binary does not hide the others.
+        run: cargo test --locked --features tui --no-fail-fast
 
       - name: Build the tests (no ltsm.wasm to run them)
         if: steps.ltsm.outputs.found != 'true'
