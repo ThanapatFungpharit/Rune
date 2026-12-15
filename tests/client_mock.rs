@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rune::ltsm::Ltsm;
-use rune::{Client, Config, Error, QrLoginEvent, QrLoginOptions, Tokens};
+use rune::{Client, Config, Error, FakeSigner, QrLoginEvent, QrLoginOptions, Tokens};
 use serde_json::{Value, json};
 use wiremock::matchers::{body_json, header, method, path};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
@@ -28,11 +28,16 @@ fn logged_in(server: &MockServer) -> Client {
         mid: Some("u00000000000000000000000000000001".into()),
         ..Default::default()
     };
-    Client::with_tokens(config(server), tokens).unwrap()
+    Client::with_signer(config(server), tokens, FakeSigner).unwrap()
 }
 
-/// The expected X-Hmac, from the (reference-validated) secure module.
+/// The expected X-Hmac of a client made by `Client::with_signer(…, FakeSigner)`.
 fn hmac(token: &str, path: &str, body: &str) -> String {
+    FakeSigner::signature(token, path, body)
+}
+
+/// The expected X-Hmac of a real client, from the (reference-validated) secure module.
+fn ltsm_hmac(token: &str, path: &str, body: &str) -> String {
     Ltsm::new().unwrap().hmac(token, path, body).unwrap()
 }
 
@@ -194,7 +199,7 @@ async fn retries_unknown_error_and_5xx() {
         .respond_with(Flaky(AtomicUsize::new(0)))
         .mount(&server)
         .await;
-    let client = Client::with_tokens(
+    let client = Client::with_signer(
         Config {
             gateway: server.uri(),
             max_retries: 2,
@@ -204,6 +209,7 @@ async fn retries_unknown_error_and_5xx() {
             access_token: Some("A".into()),
             ..Default::default()
         },
+        FakeSigner,
     )
     .unwrap();
     assert_eq!(client.last_op_revision().await.unwrap(), 42);
@@ -228,7 +234,7 @@ async fn auth_kickout_is_not_retried() {
 #[tokio::test]
 async fn not_logged_in_fails_fast() {
     let server = MockServer::start().await;
-    let client = Client::new(config(&server)).unwrap();
+    let client = Client::with_signer(config(&server), Tokens::default(), FakeSigner).unwrap();
     assert!(matches!(client.profile().await, Err(Error::LoginRequired)));
 }
 
@@ -330,7 +336,9 @@ async fn operation_stream_resumes_from_cursor_and_dedupes() {
     assert_eq!(ops.local_rev, Some(151));
 }
 
+/// The real client: QR login runs in the secure module, which also signs every request.
 #[tokio::test]
+#[cfg_attr(not(feature = "ltsm-tests"), ignore = "needs ltsm.wasm")]
 async fn qr_login_full_flow_with_pin() {
     let server = MockServer::start().await;
     let svc = "/api/talk/thrift/LoginQrCode/SecondaryQrCodeLoginService";
@@ -413,7 +421,7 @@ async fn qr_login_full_flow_with_pin() {
             let body = std::str::from_utf8(&r.body).unwrap();
             assert_eq!(
                 r.headers.get("x-hmac").unwrap().to_str().unwrap(),
-                hmac("", r.url.path(), body)
+                ltsm_hmac("", r.url.path(), body)
             );
         }
     }
@@ -495,7 +503,7 @@ async fn token_refresher_renews_ahead_of_time() {
         duration_until_refresh_in_sec: Some(3600),
         ..Default::default()
     };
-    let client = Client::with_tokens(config(&server), tokens).unwrap();
+    let client = Client::with_signer(config(&server), tokens, FakeSigner).unwrap();
     let task = client.spawn_token_refresher();
     let mut rx = client.subscribe_tokens();
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
@@ -529,7 +537,7 @@ async fn token_refresher_stops_when_login_is_required() {
         duration_until_refresh_in_sec: Some(5),
         ..Default::default()
     };
-    let client = Client::with_tokens(config(&server), tokens).unwrap();
+    let client = Client::with_signer(config(&server), tokens, FakeSigner).unwrap();
     let res = tokio::time::timeout(std::time::Duration::from_secs(10), client.run_token_refresher())
         .await
         .expect("returns");
@@ -776,7 +784,7 @@ async fn an_operation_that_stops_the_stream_is_delivered_again_on_resume() {
         access_token: Some("ACCESS-1".into()),
         ..Default::default()
     };
-    let client = Client::with_tokens(config(&server), tokens).unwrap();
+    let client = Client::with_signer(config(&server), tokens, FakeSigner).unwrap();
     let mut ops = client.operations(Some(100));
     ops.decrypt = true;
     let err = ops.next_event().await.unwrap_err();
@@ -805,7 +813,7 @@ async fn refresh_retries_end_even_when_the_policy_never_backs_off() {
         .ok(),
         ..Default::default()
     };
-    let client = Client::with_tokens(config(&server), tokens).unwrap();
+    let client = Client::with_signer(config(&server), tokens, FakeSigner).unwrap();
     let res = tokio::time::timeout(std::time::Duration::from_secs(10), client.refresh_token())
         .await
         .expect("gives up instead of retrying forever");
@@ -829,7 +837,7 @@ async fn token_refresher_does_not_spin_on_an_already_due_token() {
         duration_until_refresh_in_sec: Some(3600),
         ..Default::default()
     };
-    let client = Client::with_tokens(config(&server), tokens).unwrap();
+    let client = Client::with_signer(config(&server), tokens, FakeSigner).unwrap();
     let task = client.spawn_token_refresher();
     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     task.abort();
@@ -838,6 +846,7 @@ async fn token_refresher_does_not_spin_on_an_already_due_token() {
 }
 
 #[tokio::test]
+#[cfg_attr(not(feature = "ltsm-tests"), ignore = "needs ltsm.wasm")]
 async fn a_failed_qr_login_frees_its_key() {
     let server = MockServer::start().await;
     let svc = "/api/talk/thrift/LoginQrCode/SecondaryQrCodeLoginService";

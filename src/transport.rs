@@ -17,7 +17,7 @@
 //! and those bytes are both signed and transmitted.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use crate::error::{ApiError, Error, Result, gateway_code, parse_error};
-use crate::ltsm::Ltsm;
+use crate::signer::{SharedLtsm, Signer};
 
 /// The Chrome gateway that fronts every Thrift service.
 pub const GATEWAY: &str = "https://line-chrome-gw.line-apps.com";
@@ -186,9 +186,11 @@ pub(crate) struct Transport {
     pub(crate) config: Config,
     tokens: RwLock<Tokens>,
     pub(crate) tokens_tx: watch::Sender<Tokens>,
-    /// The secure module. Signing takes well under a millisecond once the
-    /// per-token key is derived, so it is called inline.
-    pub(crate) ltsm: Mutex<Ltsm>,
+    /// Computes `X-Hmac`. The real one ([`crate::signer::LtsmSigner`]) takes well under a
+    /// millisecond once the per-token key is derived, so it is called inline.
+    signer: Arc<dyn Signer>,
+    /// The secure module: Letter Sealing keys and channels (and signing, for the real signer).
+    pub(crate) ltsm: Arc<SharedLtsm>,
     refresh_lock: tokio::sync::Mutex<()>,
 }
 
@@ -446,7 +448,12 @@ fn redirect_policy(credentialed: Vec<url::Origin>) -> reqwest::redirect::Policy 
 }
 
 impl Transport {
-    pub(crate) fn new(config: Config, tokens: Tokens, ltsm: Ltsm) -> Result<Self> {
+    pub(crate) fn new(
+        config: Config,
+        tokens: Tokens,
+        signer: Arc<dyn Signer>,
+        ltsm: Arc<SharedLtsm>,
+    ) -> Result<Self> {
         let credentialed = [&config.gateway, &config.obs]
             .into_iter()
             .filter_map(|u| url::Url::parse(u).ok())
@@ -465,7 +472,8 @@ impl Transport {
             config,
             tokens: RwLock::new(tokens),
             tokens_tx,
-            ltsm: Mutex::new(ltsm),
+            signer,
+            ltsm,
             refresh_lock: tokio::sync::Mutex::new(()),
         })
     }
@@ -491,7 +499,7 @@ impl Transport {
     /// `X-Hmac` for `path` (with query) + `body`, keyed by the current token.
     pub(crate) fn sign(&self, path: &str, body: &str) -> Result<String> {
         let token = self.access_token().unwrap_or_default();
-        Ok(self.ltsm.lock().unwrap().hmac(&token, path, body)?)
+        self.signer.sign(&token, path, body)
     }
 
     fn gateway_headers(&self, with_access: bool) -> HeaderMap {

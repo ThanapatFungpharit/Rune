@@ -45,6 +45,7 @@ pub mod media;
 pub mod models;
 pub mod ops;
 pub mod session;
+pub mod signer;
 #[cfg(feature = "store")]
 pub mod store;
 pub mod timeline;
@@ -62,6 +63,7 @@ pub use models::{
 };
 pub use ops::OpEvent;
 pub use session::Session;
+pub use signer::{FakeSigner, Signer};
 #[cfg(feature = "store")]
 pub use store::{PinProfile, Store};
 pub use timeline::{ObsObject, ProfileCover};
