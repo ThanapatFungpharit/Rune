@@ -23,6 +23,7 @@
 //!         QrLoginEvent::Pin(pin) => println!("enter PIN {pin} on your phone"),
 //!     })
 //!     .await?;
+//! // Sealed, with its key in the system keychain (or owner-only where there is none).
 //! Session { tokens: client.tokens(), e2ee_keys: login.e2ee_keys }.save("session.json")?;
 //!
 //! let me = client.profile().await?;
@@ -40,10 +41,12 @@ pub mod endpoints;
 pub mod error;
 pub mod events;
 mod exif;
+pub mod keychain;
 pub mod ltsm;
 pub mod media;
 pub mod models;
 pub mod ops;
+pub mod private_files;
 pub mod session;
 pub mod signer;
 #[cfg(feature = "store")]
@@ -62,7 +65,7 @@ pub use models::{
     OutgoingMessage, Profile, ReactionKind,
 };
 pub use ops::OpEvent;
-pub use session::Session;
+pub use session::{Protection, Session, SessionKeys};
 pub use signer::{FakeSigner, Signer};
 #[cfg(feature = "store")]
 pub use store::{PinProfile, Store};

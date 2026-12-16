@@ -153,6 +153,10 @@ pub enum Error {
     /// A Letter Sealing operation failed; see [`E2eeErrorKind`].
     #[error("E2EE: {0}")]
     E2ee(E2eeFailure),
+    /// A sealed session could not be opened or sealed again: its key is not
+    /// in the keychain, the keychain refused, or the file is damaged.
+    #[error("session keychain: {0}")]
+    Keychain(String),
 }
 
 /// Why a Letter Sealing operation failed.
