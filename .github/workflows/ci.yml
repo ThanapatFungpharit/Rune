@@ -1,0 +1,224 @@
+# Checks every push to main and every pull request: formatting, clippy (zero
+# warnings, as CLAUDE.md asks) and the tests of rune and of the crates its
+# commands do not build (plugin-sdk, plugins/snippets, the vendored crossterm
+# patch). The #[ignore]d tests need a real LINE session and are never run here,
+# except the ones that use the system keychain (`system_keychain`), which run on
+# each system against its own store (Secret Service via gnome-keyring on Linux).
+#
+# A few of rune's tests run LINE's ltsm.wasm (signing vectors, Letter Sealing,
+# QR login: the `ltsm-tests` feature), which is never committed; the rest sign
+# with a fake signer and always run. CI takes the wasm from LINE's Chrome
+# extension as the Chrome Web Store serves it today: only a module whose SHA-256
+# is the one rune accepts (src/ltsm/locate.rs, extension 3.7.2) is used, kept in
+# the Actions cache (never an artifact, never in git). When the store serves
+# another version or cannot be reached, those tests are reported as ignored,
+# and the run says so with a warning.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  # A new push to a pull request replaces its running checks; pushes to main all finish.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fmt:
+    name: rustfmt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          components: rustfmt
+
+      - name: cargo fmt --check
+        run: |
+          cargo fmt --check
+          (cd plugin-sdk && cargo fmt --check)
+          (cd plugins/snippets && cargo fmt --check)
+
+  rune:
+    name: rune (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # The platforms release.yml ships; macOS and Windows have their own code
+        # paths (src/dirs.rs, file permissions, signals, clipboard).
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    env:
+      # Windows: aws-lc-sys uses its prebuilt assembly objects instead of needing NASM.
+      AWS_LC_SYS_PREBUILT_NASM: "1"
+    steps:
+      # Windows runners check out with CRLF line endings; vendor/crossterm's files are CRLF on purpose.
+      - name: Keep line endings as committed
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # The store's SQLCipher builds OpenSSL from source with Perl. The `perl` that
+      # bash steps find on Windows is Git's, which OpenSSL's build refuses: use
+      # Strawberry Perl, which the runner image has.
+      - name: Use Strawberry Perl for OpenSSL
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: '"OPENSSL_SRC_PERL=C:\Strawberry\perl\bin\perl.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8'
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          components: clippy
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Clippy
+        run: cargo clippy --locked --all-targets --features tui -- -D warnings
+
+      - name: Read the ltsm.wasm rune accepts
+        id: want
+        shell: bash
+        run: |
+          sha=$(sed -n 's/^pub const LTSM_SHA256: &str = "\([0-9a-f]\{64\}\)";/\1/p' src/ltsm/locate.rs)
+          id=$(sed -n 's/^const EXTENSION_ID: &str = "\([a-p]\{32\}\)";/\1/p' src/ltsm/locate.rs)
+          [ -n "$sha" ] && [ -n "$id" ] || { echo "::error::LTSM_SHA256 or EXTENSION_ID not found in src/ltsm/locate.rs"; exit 1; }
+          echo "sha=$sha" >>"$GITHUB_OUTPUT"
+          echo "id=$id" >>"$GITHUB_OUTPUT"
+
+      # Keyed by the accepted SHA-256, shared by the three systems. Only a file
+      # that matched is ever saved.
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: assets/ltsm.wasm
+          key: ltsm-wasm-${{ steps.want.outputs.sha }}
+          enableCrossOsArchive: true
+
+      - name: Get ltsm.wasm from LINE's Chrome extension
+        id: ltsm
+        shell: bash
+        env:
+          LTSM_SHA256: ${{ steps.want.outputs.sha }}
+          EXTENSION_ID: ${{ steps.want.outputs.id }}
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then py=python; else py=python3; fi
+          if [ ! -f assets/ltsm.wasm ]; then
+            crx="$RUNNER_TEMP/line-extension.crx"
+            # The Web Store's update service; it always serves the newest version.
+            if ! curl --fail --silent --show-error --location --retry 3 -o "$crx" \
+                "https://clients2.google.com/service/update2/crx?response=redirect&prodversion=140.0&acceptformat=crx2,crx3&x=id%3D${EXTENSION_ID}%26uc"; then
+              echo "::warning::could not download LINE's Chrome extension from the Chrome Web Store"
+              echo "found=false" >>"$GITHUB_OUTPUT"
+              exit 0
+            fi
+            mkdir -p assets
+            # A CRX is a zip with a header in front, which zipfile skips. Only a
+            # .wasm member with the accepted hash is written; nothing else is unpacked.
+            "$py" -I - "$crx" assets/ltsm.wasm <<'PY' || echo "::warning::the downloaded extension could not be read"
+          import hashlib, json, os, sys, zipfile
+          crx, out = sys.argv[1], sys.argv[2]
+          want = os.environ["LTSM_SHA256"]
+          with zipfile.ZipFile(crx) as z:
+              try:
+                  version = json.loads(z.read("manifest.json").decode("utf-8-sig")).get("version", "?")
+              except Exception:
+                  version = "?"
+              print(f"LINE extension version on the Chrome Web Store: {version}")
+              for name in z.namelist():
+                  if name.endswith(".wasm"):
+                      data = z.read(name)
+                      digest = hashlib.sha256(data).hexdigest()
+                      print(f"{name}: sha256 {digest}")
+                      if digest == want:
+                          with open(out, "wb") as f:
+                              f.write(data)
+                          sys.exit(0)
+          print(f"::warning::the Chrome Web Store serves LINE extension {version}, and none of its wasm modules has the SHA-256 rune accepts (the 3.7.2 build)")
+          PY
+            rm -f "$crx"
+          fi
+          if [ -f assets/ltsm.wasm ] && "$py" -I -c 'import hashlib, os, sys; sys.exit(hashlib.sha256(open("assets/ltsm.wasm", "rb").read()).hexdigest() != os.environ["LTSM_SHA256"])'; then
+            echo "found=true" >>"$GITHUB_OUTPUT"
+          else
+            rm -f assets/ltsm.wasm
+            echo "found=false" >>"$GITHUB_OUTPUT"
+          fi
+
+      - name: Test
+        if: steps.ltsm.outputs.found == 'true'
+        # --no-fail-fast: one failing test binary does not hide the others.
+        run: cargo test --locked --features tui,ltsm-tests --no-fail-fast
+
+      - name: Test (no ltsm.wasm, its tests ignored)
+        if: steps.ltsm.outputs.found != 'true'
+        shell: bash
+        run: |
+          echo "::warning::the tests that need LINE's ltsm.wasm (3.7.2) were not run: CI could not get it (see the step above)"
+          cargo test --locked --features tui --no-fail-fast
+
+      # Sealed sessions and the encrypted store keep their keys in the system
+      # keychain: check the real one on each system (macOS Keychain, Windows Credential Manager, and on
+      # Linux a Secret Service from gnome-keyring in a private D-Bus session).
+      - name: System keychain (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends gnome-keyring dbus
+          dbus-run-session -- sh -c '
+            printf "ci-keyring" | gnome-keyring-daemon --unlock --components=secrets >/dev/null
+            cargo test --locked --features tui --lib -- --ignored system_keychain
+          '
+
+      - name: System keychain
+        if: runner.os != 'Linux'
+        run: cargo test --locked --features tui --lib -- --ignored system_keychain
+
+  crates:
+    name: plugin-sdk, snippets, crossterm patch
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          components: clippy
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            plugin-sdk
+            plugins/snippets
+            vendor/crossterm -> ../../target/vendor
+
+      - name: plugin-sdk
+        working-directory: plugin-sdk
+        run: |
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+
+      - name: plugins/snippets
+        working-directory: plugins/snippets
+        run: |
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+          # The plugin's real target (the checked-in snippets.wasm is not rebuilt here:
+          # builds are not byte-for-byte reproducible across machines).
+          cargo build --locked --release --target wasm32-unknown-unknown
+
+      - name: crossterm patch (modifyOtherKeys)
+        working-directory: vendor/crossterm
+        run: cargo test --lib --features event-stream --target-dir ../../target/vendor modify_other_keys

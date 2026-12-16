@@ -10,12 +10,16 @@ use crate::cells::CellMode;
 pub const USAGE: &str = "\
 Usage: rune-tui [OPTIONS] [SESSION]
 
-A terminal chat client for LINE. SESSION is the saved login (default:
-$XDG_DATA_HOME/rune/accounts/<account>/session.json, else
-~/.local/share/rune/accounts/<account>/session.json; Windows:
-%LOCALAPPDATA%\\rune\\accounts\\<account>\\session.json. A legacy
-./session.json is migrated when first used. Missing accounts can be added
-from Ctrl-x › Accounts.
+A terminal chat client for LINE. SESSION names where you are logged in
+(default: the active account's, $XDG_DATA_HOME/rune/accounts/<account>/session.json,
+else ~/.local/share/rune/accounts/<account>/session.json; Windows:
+%LOCALAPPDATA%\\rune\\accounts\\<account>\\session.json; a legacy ./session.json is
+migrated when first used). Your login (tokens and Letter
+Sealing keys) is kept with your messages in the store, SESSION with .db,
+encrypted with a key in the system keychain; a SESSION file from an older
+version moves in there at the next start. With no login, rune-tui logs in by
+QR code; more accounts are added from Ctrl-x › Accounts.
+With --no-store the login stays in the SESSION file.
 
 Options:
   --no-read-receipts  never mark chats as read (others see no read receipt)
@@ -24,8 +28,10 @@ Options:
   --cells MODE        glyphs for text pictures: quadrant (default),
                       sextant or half
   --no-mouse          leave the mouse to the terminal (text selection)
-  --db PATH           local message store (default: SESSION with .db)
-  --no-store          keep nothing on disk (in-memory store)
+  --db PATH           local message store and login (default: SESSION
+                      with .db)
+  --no-store          keep no messages on disk (in-memory store); the
+                      login is kept in SESSION
   --log PATH          append diagnostics to PATH (mode 0600; RUST_LOG sets
                       the level, default info); never tokens or messages
   --plugins DIR       where plugins are installed (default:
@@ -263,8 +269,11 @@ pub fn discover_accounts(accounts: &Path) -> std::io::Result<Vec<Account>> {
             continue;
         }
         let directory = entry.path();
+        // The login lives in `session.db` (or, with `--no-store` or a store the
+        // keychain could not encrypt, in `session.json`); `session` names both.
         let session = directory.join("session.json");
-        if !std::fs::symlink_metadata(&session).is_ok_and(|m| m.is_file()) {
+        let is_file = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file());
+        if !is_file(&session) && !is_file(&session.with_extension("db")) {
             continue;
         }
         let encoded = entry.file_name().to_string_lossy().into_owned();

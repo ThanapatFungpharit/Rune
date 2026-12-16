@@ -193,7 +193,7 @@ impl Client {
         let attempts = max_count.max((opts.wait.as_secs() / interval) as u32 + 1);
 
         // The QR secret: a Curve25519 key generated inside the secure module.
-        let curve_key = self.with_ltsm(|l| l.generate_curve_key())?;
+        let curve_key = self.in_ltsm(|l| l.generate_curve_key())?;
         let result = self
             .qr_login_with_key(
                 &opts,
@@ -206,7 +206,7 @@ impl Client {
             )
             .await;
         // Freed however the login ended (a timeout or a refused scan included).
-        let released = self.with_ltsm(|l| l.release_key(curve_key));
+        let released = self.in_ltsm(|l| l.release_key(curve_key));
         let result = result?;
         released?;
         if !result.e2ee_keys.is_empty() {
@@ -227,7 +227,7 @@ impl Client {
         attempts: u32,
         curve_key: crate::ltsm::KeyHandle,
     ) -> Result<LoginResult> {
-        let public_key = self.with_ltsm(|l| l.public_key(curve_key))?;
+        let public_key = self.in_ltsm(|l| l.public_key(curve_key))?;
         on_event(QrLoginEvent::QrUrl(append_qr_secret(callback, &public_key)?));
 
         // The scan poll retries on 410 only, like the extension.
@@ -339,7 +339,7 @@ impl Client {
                 .map_err(|e| Error::Protocol(format!("metaData.{k}: {e}")))
         };
         let (server_pub, chain) = (field("publicKey")?, field("encryptedKeyChain")?);
-        self.with_ltsm(|l| -> Result<Vec<E2eeKey>> {
+        self.in_ltsm(|l| -> Result<Vec<E2eeKey>> {
             let ch = l.create_channel(curve_key, &server_pub)?;
             let handles = l.unwrap_keychain(ch, &chain)?;
             l.release_channel(ch)?;

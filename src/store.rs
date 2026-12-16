@@ -20,8 +20,11 @@
 //!   named, ordered pin lists ([`PinProfile`]); each account has its own
 //!   lists and one active list.
 //!
-//! The file holds private conversations in clear text, so it is created with
-//! owner-only permissions (0600) on Unix; protect it like `session.json`.
+//! The file holds private conversations, and it can hold the login too
+//! ([`Store::save_session`]). [`Store::open_protected`] encrypts the whole
+//! file with SQLCipher, under a key kept in the system keychain, and falls back
+//! to an unencrypted file where there is no keychain; [`Store::open`] never
+//! encrypts. Either way it is created with owner-only permissions (0600) on Unix.
 //!
 //! [`Store::apply`] folds an [`Operation`] from the event stream into the
 //! store and records its revision as the stream position, atomically; call
@@ -31,19 +34,23 @@
 //! [`Client::operations`]: crate::Client::operations
 
 use std::collections::{HashMap, HashSet};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::error::{Error, Result};
+use crate::keychain::{Keychain, KeychainError};
 use crate::models::{Contact, Message, Operation, ReactionKind, apply_reaction, content_type};
 use crate::ops::{OpEvent, message_id_cmp};
+use crate::session::{Protection, Session};
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS login (id INTEGER PRIMARY KEY CHECK (id = 1), session TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS profiles (
     mid TEXT PRIMARY KEY,
     name TEXT NOT NULL DEFAULT '',
@@ -157,6 +164,78 @@ CREATE TABLE IF NOT EXISTS pinned_chats (
 );
 ";
 
+/// Which rows of `messages` (as `{row}`: `new`, `old` or `messages`) are in
+/// the search index: text messages, decrypted and not unsent, whose id is a
+/// plain positive number (LINE's always are). The index is keyed by that
+/// number, which a `VACUUM` cannot renumber as it can `rowid`s.
+fn searchable(row: &str) -> String {
+    format!(
+        "({row}.content_type = {text} AND {row}.unsent = 0 AND {row}.e2ee_error IS NULL
+          AND {row}.id_num > 0 AND {row}.id = CAST({row}.id_num AS TEXT)
+          AND json_extract({row}.json, '$.text') IS NOT NULL)",
+        text = content_type::TEXT
+    )
+}
+
+/// The trigger that takes a deleted message out of the search index. It is
+/// left out while a whole wipe empties the index at once (`wipe_messages`).
+fn search_remove_trigger() -> String {
+    format!(
+        "CREATE TRIGGER IF NOT EXISTS message_search_remove AFTER DELETE ON messages
+         WHEN {old} BEGIN
+             INSERT INTO message_search (message_search, rowid, text)
+             VALUES ('delete', old.id_num, json_extract(old.json, '$.text'));
+         END;",
+        old = searchable("old")
+    )
+}
+
+/// The search index (schema 4): an FTS5 trigram index over the text of the
+/// searchable messages, so a substring search reads only the messages that
+/// contain it. Trigrams keep `str::contains` semantics (and work for Thai,
+/// which has no spaces between words). It stores no copy of the text: its
+/// content is the `message_search_source` view, and triggers keep it in
+/// step with every write to `messages`. `secure-delete` removes a deleted
+/// message's entries from the index at once instead of leaving them until a
+/// merge, so with the `secure_delete` pragma no copy of its text is left.
+fn search_schema() -> String {
+    let (new, old) = (searchable("new"), searchable("old"));
+    format!(
+        "CREATE VIEW IF NOT EXISTS message_search_source AS
+             SELECT id_num, json_extract(json, '$.text') AS text FROM messages WHERE {source};
+         CREATE VIRTUAL TABLE IF NOT EXISTS message_search USING fts5 (
+             text, content = 'message_search_source', content_rowid = 'id_num', tokenize = 'trigram'
+         );
+         INSERT INTO message_search (message_search, rank) VALUES ('secure-delete', 1);
+         CREATE TRIGGER IF NOT EXISTS message_search_add AFTER INSERT ON messages
+         WHEN {new} BEGIN
+             INSERT INTO message_search (rowid, text) VALUES (new.id_num, json_extract(new.json, '$.text'));
+         END;
+         {remove}
+         CREATE TRIGGER IF NOT EXISTS message_search_change AFTER UPDATE ON messages
+         WHEN {old} IS NOT {new} OR old.id_num IS NOT new.id_num
+             OR json_extract(old.json, '$.text') IS NOT json_extract(new.json, '$.text')
+         BEGIN
+             INSERT INTO message_search (message_search, rowid, text)
+                 SELECT 'delete', old.id_num, json_extract(old.json, '$.text') WHERE {old};
+             INSERT INTO message_search (rowid, text)
+                 SELECT new.id_num, json_extract(new.json, '$.text') WHERE {new};
+         END;",
+        source = searchable("messages"),
+        remove = search_remove_trigger(),
+    )
+}
+
+/// Search queries shorter than this (in characters) cannot use the trigram
+/// index and scan the chat's messages instead.
+const SEARCH_INDEX_MIN_CHARS: usize = 3;
+
+/// A query found in at least this many messages (in all chats) is searched
+/// by scanning the chat too: reading every match through the index and
+/// sorting them would cost more than a scan, which stops at the newest
+/// `limit` matches (quickly, unless the query is rare in this chat).
+const SEARCH_INDEX_MAX_MATCHES: i64 = 2000;
+
 /// The pin profile created for an account that has none.
 pub const DEFAULT_PIN_PROFILE: &str = "Default";
 
@@ -254,9 +333,10 @@ impl std::fmt::Debug for Store {
     }
 }
 
-/// Everything cached for the bound account (pins and settings are not).
+/// Everything cached for the bound account (pins and settings are not),
+/// apart from the messages (`Store::wipe_messages`).
 const ACCOUNT_DATA_WIPE: &str = "
-    DELETE FROM chats; DELETE FROM messages; DELETE FROM contacts; DELETE FROM read_marks; DELETE FROM read_log;
+    DELETE FROM chats; DELETE FROM contacts; DELETE FROM read_marks; DELETE FROM read_log;
     DELETE FROM users; DELETE FROM pending_receipts; DELETE FROM images;
     DELETE FROM meta WHERE key = 'stream_rev' OR key LIKE 'cache.%';";
 
@@ -294,6 +374,183 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// The keychain entry (under [`crate::keychain::SERVICE`]) holding the key of
+/// encrypted stores. One key serves every store of the user, so a store still
+/// opens after it is moved or copied.
+pub const STORE_KEY_ENTRY: &str = "store-key";
+
+/// How [`Store::open_protected`] found and left the file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoreProtection {
+    /// [`Protection::Sealed`] when the file is encrypted.
+    pub protection: Protection,
+    /// The file was unencrypted and has just been encrypted.
+    pub encrypted_now: bool,
+}
+
+/// The first bytes of an unencrypted SQLite database; an encrypted one starts
+/// with a random salt.
+const PLAIN_HEADER: &[u8; 16] = b"SQLite format 3\0";
+
+enum FileState {
+    /// No file, or an empty one (SQLite takes it for a new database).
+    Missing,
+    Plain,
+    Encrypted,
+}
+
+fn file_state(path: &Path) -> std::io::Result<FileState> {
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(FileState::Missing),
+        Err(e) => return Err(e),
+    };
+    let mut header = [0u8; 16];
+    let mut filled = 0;
+    while filled < header.len() {
+        match file.read(&mut header[filled..])? {
+            0 => break,
+            n => filled += n,
+        }
+    }
+    Ok(match filled {
+        0 => FileState::Missing,
+        16 if &header == PLAIN_HEADER => FileState::Plain,
+        _ => FileState::Encrypted,
+    })
+}
+
+/// The store key from `keychain`; with `create`, a new random one is filed
+/// there when it has none.
+fn store_key(keychain: &dyn Keychain, create: bool) -> std::result::Result<Option<[u8; 32]>, KeychainError> {
+    if let Some(stored) = keychain.get(STORE_KEY_ENTRY)? {
+        let key: [u8; 32] = stored.try_into().map_err(|_| {
+            KeychainError::Failed(format!(
+                "the keychain entry {STORE_KEY_ENTRY} is not a 256-bit key"
+            ))
+        })?;
+        return Ok(Some(key));
+    }
+    if !create {
+        return Ok(None);
+    }
+    let mut key = [0u8; 32];
+    getrandom::fill(&mut key).map_err(|e| KeychainError::Failed(format!("no random numbers: {e}")))?;
+    keychain.set(STORE_KEY_ENTRY, &key)?;
+    Ok(Some(key))
+}
+
+/// SQLCipher's form of a raw 256-bit key (used as is, without key derivation).
+fn raw_key(key: &[u8; 32]) -> String {
+    let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+    format!("x'{hex}'")
+}
+
+/// Give the connection its key, and check it: SQLCipher reads nothing until
+/// the first query, which fails if the key is wrong.
+fn apply_key(conn: &Connection, key: &[u8; 32]) -> rusqlite::Result<()> {
+    quiet(conn)?;
+    conn.pragma_update(None, "key", raw_key(key))?;
+    conn.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))
+}
+
+fn wrong_key(path: &Path, e: rusqlite::Error) -> Error {
+    match e.sqlite_error_code() {
+        Some(rusqlite::ErrorCode::NotADatabase) => Error::Keychain(format!(
+            "the store key does not open {}: it is damaged or was encrypted with another key",
+            path.display()
+        )),
+        _ => db_err(e),
+    }
+}
+
+/// SQLCipher writes its errors (a wrong key, say) to stderr, which is the
+/// terminal the TUI draws on; they come back as errors anyway.
+fn quiet(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch("PRAGMA cipher_log_level = NONE;")
+}
+
+/// `path` with `suffix` added to its file name.
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// Replace the unencrypted database at `path` with an encrypted copy:
+/// written beside it, checked, then renamed over it. Nothing is lost if
+/// this stops half-way; the leftover copy is replaced on the next try.
+fn encrypt_in_place(path: &Path, key: &[u8; 32]) -> Result<()> {
+    let copy = with_suffix(path, ".encrypting");
+    for leftover in [
+        copy.clone(),
+        with_suffix(&copy, "-wal"),
+        with_suffix(&copy, "-shm"),
+    ] {
+        match std::fs::remove_file(&leftover) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+    }
+    let copy_name = copy
+        .to_str()
+        .ok_or_else(|| Error::Protocol(format!("store: {} is not a UTF-8 path", copy.display())))?;
+    {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        opts.open(&copy)?;
+    }
+    let exported = (|| -> rusqlite::Result<()> {
+        let plain = Connection::open(path)?;
+        quiet(&plain)?;
+        // Everything in the write-ahead log goes into the copy too.
+        plain.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        plain.execute(
+            "ATTACH DATABASE ?1 AS encrypted KEY ?2",
+            params![copy_name, raw_key(key)],
+        )?;
+        plain.query_row("SELECT sqlcipher_export('encrypted')", [], |_| Ok(()))?;
+        plain.execute_batch("DETACH DATABASE encrypted;")?;
+        plain.close().map_err(|(_, e)| e)?;
+        let check = Connection::open(&copy)?;
+        apply_key(&check, key)?;
+        check
+            .query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))
+            .and_then(|answer| {
+                if answer == "ok" {
+                    Ok(())
+                } else {
+                    Err(rusqlite::Error::SqliteFailure(
+                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+                        Some(format!("the encrypted copy failed its check: {answer}")),
+                    ))
+                }
+            })
+    })();
+    if let Err(e) = exported {
+        let _ = std::fs::remove_file(&copy);
+        return Err(Error::Protocol(format!(
+            "store: encrypting {} failed: {e}",
+            path.display()
+        )));
+    }
+    // The unencrypted log and index belong to the old file; with them beside
+    // the encrypted one SQLite would try to replay them.
+    for companion in [with_suffix(path, "-wal"), with_suffix(path, "-shm")] {
+        match std::fs::remove_file(&companion) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+    }
+    std::fs::rename(&copy, path)?;
+    Ok(())
+}
+
 impl Store {
     /// Run `f` with this store on tokio's blocking pool: SQLite calls block
     /// (on the disk, and on the connection's lock while another thread uses
@@ -308,9 +565,97 @@ impl Store {
         crate::blocking::run(move || f(&store)).await
     }
 
-    /// Open (or create) the database at `path`, created with mode 0600.
+    /// Open (or create) the database at `path`, created with mode 0600,
+    /// unencrypted. An encrypted file needs [`Store::open_protected`] or
+    /// [`Store::open_encrypted`].
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with_key(path.as_ref(), None)
+    }
+
+    /// Open (or create) the database at `path`, encrypted with `key`; an
+    /// unencrypted database there is encrypted first. A file encrypted with
+    /// another key is refused with [`Error::Keychain`].
+    pub fn open_encrypted(path: impl AsRef<Path>, key: &[u8; 32]) -> Result<Self> {
         let path = path.as_ref();
+        if matches!(file_state(path)?, FileState::Plain) {
+            encrypt_in_place(path, key)?;
+        }
+        Self::open_with_key(path, Some(key))
+    }
+
+    /// Open (or create) the database at `path`, encrypted with the store key
+    /// kept in `keychain` (entry [`STORE_KEY_ENTRY`], made on first use).
+    ///
+    /// An unencrypted database is encrypted on the way. Where the keychain
+    /// cannot give a key, a new or unencrypted database is opened as it is,
+    /// and the answer says why ([`Protection::Plain`]); it is encrypted on
+    /// the first open that gets a key. An encrypted database whose key cannot
+    /// be had is an [`Error::Keychain`], never opened empty.
+    pub fn open_protected(
+        path: impl AsRef<Path>,
+        keychain: &dyn Keychain,
+    ) -> Result<(Self, StoreProtection)> {
+        let path = path.as_ref();
+        match file_state(path)? {
+            FileState::Encrypted => {
+                let key = match store_key(keychain, false) {
+                    Ok(Some(key)) => key,
+                    Ok(None) => {
+                        return Err(Error::Keychain(format!(
+                            "{} is encrypted, but its key is not in {}",
+                            path.display(),
+                            keychain.describe()
+                        )));
+                    }
+                    Err(e) => {
+                        return Err(Error::Keychain(format!(
+                            "cannot get the key of {} from {}: {e}",
+                            path.display(),
+                            keychain.describe()
+                        )));
+                    }
+                };
+                let store = Self::open_with_key(path, Some(&key))?;
+                Ok((
+                    store,
+                    StoreProtection {
+                        protection: Protection::Sealed,
+                        encrypted_now: false,
+                    },
+                ))
+            }
+            state => match store_key(keychain, true) {
+                Ok(Some(key)) => {
+                    let was_plain = matches!(state, FileState::Plain);
+                    if was_plain {
+                        encrypt_in_place(path, &key)?;
+                    }
+                    let store = Self::open_with_key(path, Some(&key))?;
+                    Ok((
+                        store,
+                        StoreProtection {
+                            protection: Protection::Sealed,
+                            encrypted_now: was_plain,
+                        },
+                    ))
+                }
+                Ok(None) => unreachable!("store_key makes a key when asked to"),
+                Err(why) => {
+                    let store = Self::open_with_key(path, None)?;
+                    let protection = Protection::Plain { why: Some(why) };
+                    Ok((
+                        store,
+                        StoreProtection {
+                            protection,
+                            encrypted_now: false,
+                        },
+                    ))
+                }
+            },
+        }
+    }
+
+    fn open_with_key(path: &Path, key: Option<&[u8; 32]>) -> Result<Self> {
         if !path.exists() {
             let mut opts = std::fs::OpenOptions::new();
             opts.write(true).create(true).truncate(false);
@@ -322,8 +667,12 @@ impl Store {
             opts.open(path)?;
         }
         let conn = Connection::open(path).map_err(db_err)?;
+        if let Some(key) = key {
+            apply_key(&conn, key).map_err(|e| wrong_key(path, e))?;
+        }
         // WAL keeps readers and the writer from blocking each other; SQLite
-        // creates the -wal/-shm files with the database's permissions.
+        // creates the -wal/-shm files with the database's permissions (and
+        // SQLCipher encrypts the log as it does the database).
         conn.pragma_update(None, "journal_mode", "WAL").map_err(db_err)?;
         conn.pragma_update(None, "synchronous", "NORMAL")
             .map_err(db_err)?;
@@ -363,6 +712,12 @@ impl Store {
             }
             Some(2) => Self::migrate_v2(&tx).map_err(db_err)?,
             _ => tx.execute_batch(PINNED_SCHEMA).map_err(db_err)?,
+        }
+        tx.execute_batch(&search_schema()).map_err(db_err)?;
+        if version.is_some_and(|v| v < 4) {
+            // Schema 3 → 4: index the messages stored before the index existed.
+            tx.execute_batch("INSERT INTO message_search (message_search) VALUES ('rebuild');")
+                .map_err(db_err)?;
         }
         // Left over from the removed chat-export import: imported messages had
         // negative ids (real ones never do).
@@ -645,6 +1000,7 @@ impl Store {
             .map_err(db_err)?;
         let switched = old_owner.as_deref().is_some_and(|owner| owner != my_mid);
         if switched {
+            Self::wipe_messages(&tx).map_err(db_err)?;
             tx.execute_batch(ACCOUNT_DATA_WIPE).map_err(db_err)?;
         }
         let now = now_ms();
@@ -680,12 +1036,26 @@ impl Store {
         self.with(|c| {
             let tx = c.transaction()?;
             let pin_profile = Self::current_pin_profile(&tx)?;
+            Self::wipe_messages(&tx)?;
             tx.execute_batch(ACCOUNT_DATA_WIPE)?;
             tx.execute("DELETE FROM pinned_chats WHERE pin_profile = ?1", [pin_profile])?;
             tx.commit()?;
             Self::flush_deleted(c);
             Ok(())
         })
+    }
+
+    /// Delete every stored message and empty the search index at once, rather
+    /// than message by message through the index's delete trigger (which is
+    /// put back afterwards; in the caller's transaction, so all or nothing).
+    fn wipe_messages(c: &Connection) -> rusqlite::Result<()> {
+        c.execute_batch(&format!(
+            "DROP TRIGGER IF EXISTS message_search_remove;
+             DELETE FROM messages;
+             INSERT INTO message_search (message_search) VALUES ('delete-all');
+             {}",
+            search_remove_trigger()
+        ))
     }
 
     /// Move committed changes from the write-ahead log into the database and
@@ -695,6 +1065,54 @@ impl Store {
         if let Err(e) = c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())) {
             tracing::debug!("store: checkpoint after delete failed: {e}");
         }
+    }
+
+    // -- login -----------------------------------------------------------------------
+
+    /// The login kept here ([`Store::save_session`]), if any. It survives
+    /// [`clear`](Self::clear) and an account switch in
+    /// [`bind_account`](Self::bind_account).
+    pub fn session(&self) -> Result<Option<Session>> {
+        let stored: Option<String> = self.with(|c| {
+            c.query_row("SELECT session FROM login WHERE id = 1", [], |r| r.get(0))
+                .optional()
+        })?;
+        stored
+            .map(|json| {
+                // Where, never what: serde's message can quote the value (tokens, keys).
+                serde_json::from_str(&json).map_err(|e| {
+                    Error::Protocol(format!(
+                        "store: the stored login is unreadable ({:?} error at column {})",
+                        e.classify(),
+                        e.column()
+                    ))
+                })
+            })
+            .transpose()
+    }
+
+    /// Keep `session` (tokens and Letter Sealing keys) in this database, in
+    /// place of the one kept before. Only as safe as the file: open it with
+    /// [`Store::open_protected`].
+    pub fn save_session(&self, session: &Session) -> Result<()> {
+        let json = serde_json::to_string(session)?;
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO login (id, session) VALUES (1, ?1)
+                 ON CONFLICT(id) DO UPDATE SET session = excluded.session",
+                [json],
+            )
+            .map(drop)
+        })
+    }
+
+    /// Forget the login kept here; the old copy is overwritten in the file.
+    pub fn remove_session(&self) -> Result<()> {
+        self.with(|c| {
+            c.execute("DELETE FROM login", [])?;
+            Self::flush_deleted(c);
+            Ok(())
+        })
     }
 
     // -- key/value -------------------------------------------------------------------
@@ -1442,31 +1860,98 @@ impl Store {
     /// The text messages of `chat` whose text contains `query` (trimmed;
     /// letters compared without case, as `str::to_lowercase` folds them),
     /// newest first, at most `limit`. Unsent and undecryptable ones are left
-    /// out. Only the text of each candidate is read until one matches.
+    /// out. A query of 3 characters or more that is not very common is
+    /// looked up in the trigram index, so only messages containing it are
+    /// read; others scan the chat's text messages newest first until
+    /// `limit` match (as all searches did before the index).
     pub fn search_messages(&self, chat: &str, query: &str, limit: usize) -> Result<Vec<StoredMessage>> {
         let needle = query.trim().to_lowercase();
         if needle.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
         let rows = self.with(|c| {
-            let mut st = c.prepare(
-                "SELECT json_extract(json, '$.text'), json, e2ee_error, unsent FROM messages
-                 WHERE chat = ?1 AND content_type = ?2 AND unsent = 0 AND e2ee_error IS NULL
-                 ORDER BY time DESC, id_num DESC",
-            )?;
-            let mut rows = st.query(params![chat, content_type::TEXT])?;
-            let mut found = Vec::new();
-            while found.len() < limit
-                && let Some(r) = rows.next()?
+            if needle.chars().count() >= SEARCH_INDEX_MIN_CHARS
+                && Self::index_matches(c, &needle)? < SEARCH_INDEX_MAX_MATCHES
             {
-                let text: Option<String> = r.get(0)?;
-                if text.is_some_and(|t| t.to_lowercase().contains(&needle)) {
-                    found.push((r.get(1)?, r.get(2)?, r.get(3)?));
-                }
+                Self::search_indexed(c, chat, &needle, limit)
+            } else {
+                Self::search_by_scan(c, chat, &needle, limit)
             }
-            Ok(found)
         })?;
         Self::decode(rows)
+    }
+
+    /// The first `limit` rows whose text (column 0) contains `needle`; the
+    /// rest of each row is (json, e2ee_error, unsent).
+    fn first_matches(
+        mut rows: rusqlite::Rows,
+        needle: &str,
+        limit: usize,
+    ) -> rusqlite::Result<Vec<(String, Option<String>, bool)>> {
+        let mut found = Vec::new();
+        while found.len() < limit
+            && let Some(r) = rows.next()?
+        {
+            let text: Option<String> = r.get(0)?;
+            if text.is_some_and(|t| t.to_lowercase().contains(needle)) {
+                found.push((r.get(1)?, r.get(2)?, r.get(3)?));
+            }
+        }
+        Ok(found)
+    }
+
+    /// The FTS5 phrase that matches messages containing `needle`: with the
+    /// trigram tokenizer, a phrase is a substring (quotes are text, not syntax).
+    fn search_phrase(needle: &str) -> String {
+        format!("\"{}\"", needle.replace('"', "\"\""))
+    }
+
+    /// How many messages (in all chats) the index finds for `needle`,
+    /// counted up to `SEARCH_INDEX_MAX_MATCHES`.
+    fn index_matches(c: &Connection, needle: &str) -> rusqlite::Result<i64> {
+        c.prepare_cached(
+            "SELECT count(*) FROM (SELECT rowid FROM message_search WHERE message_search MATCH ?1 LIMIT ?2)",
+        )?
+        .query_row(
+            params![Self::search_phrase(needle), SEARCH_INDEX_MAX_MATCHES],
+            |r| r.get(0),
+        )
+    }
+
+    /// Search through the trigram index. Its matches are checked again with
+    /// `str::to_lowercase`, so case folding is exactly the scan's.
+    fn search_indexed(
+        c: &Connection,
+        chat: &str,
+        needle: &str,
+        limit: usize,
+    ) -> rusqlite::Result<Vec<(String, Option<String>, bool)>> {
+        // CROSS JOIN keeps the index as the outer loop: each match is looked
+        // up by its id, instead of every message of the chat being tried.
+        let mut statement = c.prepare_cached(
+            "SELECT json_extract(m.json, '$.text'), m.json, m.e2ee_error, m.unsent
+             FROM message_search s CROSS JOIN messages m ON m.id = CAST(s.rowid AS TEXT)
+             WHERE message_search MATCH ?1 AND m.chat = ?2
+             ORDER BY m.time DESC, m.id_num DESC",
+        )?;
+        let rows = statement.query(params![Self::search_phrase(needle), chat])?;
+        Self::first_matches(rows, needle, limit)
+    }
+
+    /// Search by reading the chat's text messages, newest first.
+    fn search_by_scan(
+        c: &Connection,
+        chat: &str,
+        needle: &str,
+        limit: usize,
+    ) -> rusqlite::Result<Vec<(String, Option<String>, bool)>> {
+        let mut statement = c.prepare_cached(
+            "SELECT json_extract(json, '$.text'), json, e2ee_error, unsent FROM messages
+             WHERE chat = ?1 AND content_type = ?2 AND unsent = 0 AND e2ee_error IS NULL
+             ORDER BY time DESC, id_num DESC",
+        )?;
+        let rows = statement.query(params![chat, content_type::TEXT])?;
+        Self::first_matches(rows, needle, limit)
     }
 
     /// The album posts of `chat` (content type 16, `serviceType` `AB`),
@@ -2080,6 +2565,340 @@ mod tests {
         assert_eq!(ids("café", 10), ["50"], "unsent ones drop out");
     }
 
+    /// The search index holds exactly the searchable messages (FTS5 checks
+    /// itself against its content view).
+    fn assert_search_index_in_step(s: &Store) {
+        s.with(|c| {
+            c.execute(
+                "INSERT INTO message_search (message_search, rank) VALUES ('integrity-check', 1)",
+                [],
+            )
+        })
+        .expect("search index out of step with the messages");
+    }
+
+    fn indexed_ids(s: &Store) -> Vec<i64> {
+        s.with(|c| {
+            let mut st = c.prepare("SELECT rowid FROM message_search ORDER BY rowid")?;
+            st.query_map([], |r| r.get(0))?.collect()
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn search_index_follows_every_change_to_the_messages() {
+        let s = Store::open_in_memory().unwrap();
+        s.bind_account("Ume").unwrap();
+        let search = |q: &str| -> Vec<String> {
+            s.search_messages("Cg", q, 10)
+                .unwrap()
+                .into_iter()
+                .map(|m| m.message.id)
+                .collect()
+        };
+        s.put_messages(
+            "Cg",
+            &[
+                msg("1", "Ua", "Cg", 10, "lunch at noon"),
+                msg("2", "Ua", "Cg", 20, "second lunch"),
+                msg("3", "Ua", "Cg", 30, "sealed"),
+            ],
+            None,
+        )
+        .unwrap();
+        // Sealed until decrypted: not searchable, then searchable.
+        let mut sealed = msg("4", "Ub", "Cg", 40, "");
+        sealed.text = None;
+        s.put_message("Cg", &sealed, Some("no key")).unwrap();
+        assert_search_index_in_step(&s);
+        assert_eq!(indexed_ids(&s), [1, 2, 3]);
+        s.put_message("Cg", &msg("4", "Ub", "Cg", 40, "late lunch"), None)
+            .unwrap();
+        assert_eq!(search("lunch"), ["4", "2", "1"]);
+        // A re-fetched copy with new text replaces the indexed text.
+        s.put_message("Cg", &msg("2", "Ua", "Cg", 20, "second dinner"), None)
+            .unwrap();
+        assert_eq!(search("lunch"), ["4", "1"]);
+        assert_eq!(search("dinner"), ["2"]);
+        // A reaction rewrites the JSON but not the text.
+        s.set_reaction("1", "Ub", Some(ReactionKind::Predefined(2)), 50)
+            .unwrap();
+        assert_eq!(search("lunch"), ["4", "1"]);
+        assert_search_index_in_step(&s);
+        s.mark_unsent("4").unwrap();
+        assert_eq!(search("lunch"), ["1"]);
+        assert_eq!(indexed_ids(&s), [1, 2, 3]);
+        s.put_message("Cother", &msg("9", "Ua", "Cother", 90, "lunch elsewhere"), None)
+            .unwrap();
+        s.clear_messages("Cg").unwrap();
+        assert_eq!(indexed_ids(&s), [9]);
+        s.put_message("Cg", &msg("5", "Ua", "Cg", 50, "lunch again"), None)
+            .unwrap();
+        s.delete_chat("Cg").unwrap();
+        assert_eq!(indexed_ids(&s), [9]);
+        assert_search_index_in_step(&s);
+        s.put_message("Cg", &msg("6", "Ua", "Cg", 60, "lunch once more"), None)
+            .unwrap();
+        s.clear().unwrap();
+        assert!(indexed_ids(&s).is_empty());
+        assert_search_index_in_step(&s);
+        // The delete trigger is back after a wipe.
+        s.put_message("Cg", &msg("7", "Ua", "Cg", 70, "lunch"), None)
+            .unwrap();
+        s.clear_messages("Cg").unwrap();
+        assert!(indexed_ids(&s).is_empty());
+        s.put_message("Cg", &msg("8", "Ua", "Cg", 80, "lunch"), None)
+            .unwrap();
+        assert!(s.bind_account("Uother").unwrap());
+        assert!(indexed_ids(&s).is_empty());
+        assert_search_index_in_step(&s);
+    }
+
+    #[test]
+    fn search_handles_short_queries_quotes_and_odd_ids() {
+        let s = Store::open_in_memory().unwrap();
+        s.put_messages(
+            "Cg",
+            &[
+                msg("1", "Ua", "Cg", 10, "say \"hi\" OR NOT"),
+                msg("2", "Ua", "Cg", 20, "ok"),
+                // Not a plain number: kept out of the index, as are its matches.
+                msg("local-3", "Ua", "Cg", 30, "say hi"),
+            ],
+            None,
+        )
+        .unwrap();
+        assert_search_index_in_step(&s);
+        let ids = |q: &str| -> Vec<String> {
+            s.search_messages("Cg", q, 10)
+                .unwrap()
+                .into_iter()
+                .map(|m| m.message.id)
+                .collect()
+        };
+        assert_eq!(ids("\"hi\""), ["1"], "quotes are text, not FTS syntax");
+        assert_eq!(ids("or not"), ["1"], "operators are text too");
+        assert_eq!(ids("OK"), ["2"], "short queries scan");
+        assert_eq!(ids("hi"), ["local-3", "1"]);
+        assert!(ids("*").is_empty() && ids("say *").is_empty());
+    }
+
+    #[test]
+    fn opening_a_schema_3_store_indexes_its_messages() {
+        let path = temp_db("v3");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        conn.execute_batch(PINNED_SCHEMA).unwrap();
+        conn.execute_batch("INSERT INTO meta (key, value) VALUES ('schema', '3');")
+            .unwrap();
+        for (id, text) in [("1", "ไปกินข้าวที่ร้านกาแฟ"), ("2", "coffee later?")]
+        {
+            conn.execute(
+                "INSERT INTO messages (id, id_num, chat, sender, time, content_type, json)
+                 VALUES (?1, ?2, 'Cg', 'Ua', ?2, 0, ?3)",
+                params![
+                    id,
+                    id_num(id),
+                    serde_json::to_string(&msg(id, "Ua", "Cg", id_num(id), text)).unwrap()
+                ],
+            )
+            .unwrap();
+        }
+        drop(conn);
+        let s = Store::open(&path).unwrap();
+        assert_search_index_in_step(&s);
+        assert_eq!(indexed_ids(&s), [1, 2]);
+        let found = s.search_messages("Cg", "กาแฟ", 10).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].message.id, "1");
+        assert_eq!(s.get("schema").unwrap().as_deref(), Some("4"));
+        drop(s);
+        // Opening again does not rebuild or duplicate anything.
+        let s = Store::open(&path).unwrap();
+        assert_eq!(indexed_ids(&s), [1, 2]);
+        assert_search_index_in_step(&s);
+        drop(s);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    #[test]
+    fn deleted_text_leaves_the_search_index_file() {
+        let path = temp_db("search-wipe");
+        let s = Store::open(&path).unwrap();
+        s.bind_account("Ume").unwrap();
+        // "qzx" is a trigram no other text here has; FTS5 stores it whole.
+        let file_has = |needle: &[u8]| {
+            [path.clone(), PathBuf::from(format!("{}-wal", path.display()))]
+                .iter()
+                .map(|p| std::fs::read(p).unwrap_or_default())
+                .any(|bytes| bytes.windows(needle.len()).any(|w| w == needle))
+        };
+        let msgs: Vec<Message> = (1..=50)
+            .map(|i| msg(&i.to_string(), "Ua", "Ua", i, &format!("plain words {i}")))
+            .collect();
+        s.put_messages("Ua", &msgs, None).unwrap();
+        s.put_message("Ub", &msg("99", "Ub", "Ume", 99, "qzxv"), None)
+            .unwrap();
+        assert!(file_has(b"qzx"), "the check below would prove nothing");
+        s.delete_chat("Ub").unwrap();
+        s.with(|c| {
+            Store::flush_deleted(c);
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            !file_has(b"qzx"),
+            "a deleted message's trigrams are still in the file"
+        );
+        s.put_message("Ub", &msg("100", "Ub", "Ume", 100, "qzxv"), None)
+            .unwrap();
+        assert!(file_has(b"qzx"));
+        s.clear().unwrap();
+        assert!(!file_has(b"qzx"), "cleared trigrams are still in the file");
+        drop(s);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    /// Search speed with and without the index: `cargo test --release --lib
+    /// search_speed -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "benchmark"]
+    fn search_speed() {
+        let path = temp_db("search-speed");
+        let s = Store::open(&path).unwrap();
+        let words = [
+            "lunch",
+            "meeting",
+            "tomorrow",
+            "ok",
+            "see you",
+            "ไปกินข้าว",
+            "ที่ร้าน",
+            "กาแฟ",
+            "photo",
+            "haha",
+        ];
+        let chats = ["Cbig", "Cother1", "Cother2", "Cother3"];
+        let per_chat = 50_000;
+        let fill = |store: &Store| {
+            let started = std::time::Instant::now();
+            let mut next_id = 1_000_000_000_000_000_000i64;
+            for chat in chats {
+                let msgs: Vec<Message> = (0..per_chat)
+                    .map(|i| {
+                        next_id += 1;
+                        let elsewhere = if chat == "Cbig" { "" } else { " brunch" };
+                        let text = format!(
+                            "{} {} {} #{i}{elsewhere}",
+                            words[i % words.len()],
+                            words[(i * 7 + 3) % words.len()],
+                            words[(i * 13 + 5) % words.len()]
+                        );
+                        msg(&next_id.to_string(), "Ua", chat, next_id, &text)
+                    })
+                    .collect();
+                for batch in msgs.chunks(500) {
+                    store.put_messages(chat, batch, None).unwrap();
+                }
+            }
+            started.elapsed()
+        };
+        let unindexed_path = temp_db("search-speed-unindexed");
+        let unindexed = Store::open(&unindexed_path).unwrap();
+        unindexed
+            .with(|c| {
+                c.execute_batch(
+                    "DROP TRIGGER message_search_add; DROP TRIGGER message_search_remove;
+                     DROP TRIGGER message_search_change;",
+                )
+            })
+            .unwrap();
+        let unindexed_insert_time = fill(&unindexed);
+        // What opening an existing (schema 3) store with this many messages costs.
+        let started = std::time::Instant::now();
+        unindexed
+            .with(|c| c.execute_batch("INSERT INTO message_search (message_search) VALUES ('rebuild');"))
+            .unwrap();
+        println!(
+            "indexing them all (the schema 4 migration) took {:.2?}",
+            started.elapsed()
+        );
+        drop(unindexed);
+        let insert_time = fill(&s);
+        println!("stored without the index in {unindexed_insert_time:.2?}");
+        // A rare word, near the start of the big chat.
+        s.put_message(
+            "Cbig",
+            &msg("1000000000000000005", "Ua", "Cbig", 5, "the zebra crossing"),
+            None,
+        )
+        .unwrap();
+        let time = |label: &str, f: &dyn Fn() -> usize| {
+            f();
+            let runs = 20;
+            let started = std::time::Instant::now();
+            let mut hits = 0;
+            for _ in 0..runs {
+                hits = f();
+            }
+            let per_run = started.elapsed() / runs;
+            println!("{label:<34} {per_run:>12.2?}  ({hits} hits)");
+        };
+        println!(
+            "{} messages in {} chats, stored in {insert_time:.2?}",
+            per_chat * chats.len(),
+            chats.len()
+        );
+        for query in [
+            "zebra",
+            "nothing like this",
+            "lunch",
+            "brunch",
+            "กาแฟ",
+            "see you tomorrow",
+        ] {
+            let needle = query.to_lowercase();
+            time(&format!("before (scan)  {query}"), &|| {
+                s.with(|c| Store::search_by_scan(c, "Cbig", &needle, 200))
+                    .unwrap()
+                    .len()
+            });
+            time(&format!("after          {query}"), &|| {
+                s.search_messages("Cbig", query, 200).unwrap().len()
+            });
+        }
+        let size = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+        s.with(|c| {
+            Store::flush_deleted(c);
+            Ok(())
+        })
+        .unwrap();
+        let index_bytes: i64 = s
+            .with(|c| {
+                c.query_row(
+                    "SELECT COALESCE(SUM(LENGTH(block)), 0) FROM message_search_data",
+                    [],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap();
+        println!(
+            "database {} MB, of which index data {} MB",
+            size(&path) / 1_000_000,
+            index_bytes / 1_000_000
+        );
+        drop(s);
+        for db in [&path, &unindexed_path] {
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
+            }
+        }
+    }
+
     #[test]
     fn messages_from_joins_a_stored_message_to_the_loaded_history() {
         let s = Store::open_in_memory().unwrap();
@@ -2211,7 +3030,7 @@ mod tests {
         drop(conn);
 
         let s = Store::open(&path).unwrap();
-        assert_eq!(s.get("schema").unwrap().as_deref(), Some("3"));
+        assert_eq!(s.get("schema").unwrap().as_deref(), Some("4"));
         assert_eq!(s.pinned_chats().unwrap(), ["Ua", "Ub"]);
         assert_eq!(s.profile().unwrap().mid, "Ulegacy");
         let lists = s.pin_profiles().unwrap();
@@ -2353,7 +3172,7 @@ mod tests {
         drop(conn);
 
         let s = Store::open(&path).unwrap();
-        assert_eq!(s.get("schema").unwrap().as_deref(), Some("3"));
+        assert_eq!(s.get("schema").unwrap().as_deref(), Some("4"));
         assert_eq!(s.pinned_chats().unwrap(), ["Cy", "Cx"], "order is kept");
         assert_eq!(s.pinned_chats_of("UB").unwrap(), ["Cz"]);
         assert_eq!(s.pinned_chats_of("").unwrap(), ["Cu"]);
@@ -2923,6 +3742,244 @@ mod tests {
         drop(s);
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    mod encryption {
+        use super::*;
+        use crate::auth::E2eeKey;
+        use crate::keychain::{MemoryKeychain, NoKeychain};
+
+        const MESSAGE_TEXT: &str = "PRIVATE-MESSAGE-TEXT";
+
+        /// A database path, removed with its companions when dropped.
+        struct ScratchDb(PathBuf);
+
+        impl ScratchDb {
+            fn new(tag: &str) -> Self {
+                ScratchDb(temp_db(tag))
+            }
+        }
+
+        impl Drop for ScratchDb {
+            fn drop(&mut self) {
+                for suffix in ["", "-wal", "-shm", ".encrypting"] {
+                    let _ = std::fs::remove_file(with_suffix(&self.0, suffix));
+                }
+            }
+        }
+
+        fn secret_session() -> Session {
+            let mut session = Session::default();
+            session.tokens.mid = Some("u0123".into());
+            session.tokens.access_token = Some("ACCESS-TOKEN-NOT-ON-DISK".into());
+            session.e2ee_keys = vec![E2eeKey {
+                key_id: 7,
+                exported: "PRIVATE-KEY-NOT-ON-DISK".into(),
+            }];
+            session
+        }
+
+        fn fill(store: &Store) {
+            store
+                .put_message(
+                    "Cg",
+                    &msg("100", "Ua", "Cg", 1, &format!("{MESSAGE_TEXT} lunch")),
+                    None,
+                )
+                .unwrap();
+            store.save_session(&secret_session()).unwrap();
+        }
+
+        /// The database and its log, as bytes, for looking for plain text.
+        fn on_disk(path: &Path) -> Vec<u8> {
+            let mut bytes = std::fs::read(path).unwrap();
+            bytes.extend(std::fs::read(with_suffix(path, "-wal")).unwrap_or_default());
+            bytes
+        }
+
+        fn readable(bytes: &[u8], text: &str) -> bool {
+            bytes.windows(text.len()).any(|w| w == text.as_bytes())
+        }
+
+        fn assert_nothing_readable(path: &Path) {
+            let bytes = on_disk(path);
+            assert!(!bytes.starts_with(PLAIN_HEADER), "the file is not encrypted");
+            for secret in [MESSAGE_TEXT, "ACCESS-TOKEN", "PRIVATE-KEY"] {
+                assert!(!readable(&bytes, secret), "{secret} is readable in the file");
+            }
+        }
+
+        fn assert_filled(store: &Store) {
+            assert_eq!(store.session().unwrap(), Some(secret_session()));
+            let found = store.search_messages("Cg", "lunch", 10).unwrap();
+            assert_eq!(found.len(), 1, "the search index came along");
+        }
+
+        #[test]
+        fn a_protected_store_is_encrypted_and_opens_again() {
+            let db = ScratchDb::new("protected");
+            let keychain = MemoryKeychain::new();
+            let (store, how) = Store::open_protected(&db.0, &keychain).unwrap();
+            assert_eq!(
+                how,
+                StoreProtection {
+                    protection: Protection::Sealed,
+                    encrypted_now: false
+                }
+            );
+            fill(&store);
+            assert_nothing_readable(&db.0);
+            drop(store);
+            assert_nothing_readable(&db.0);
+            assert_eq!(keychain.len(), 1);
+
+            let (store, how) = Store::open_protected(&db.0, &keychain).unwrap();
+            assert!(how.protection.is_sealed() && !how.encrypted_now);
+            assert_filled(&store);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&db.0).unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o600);
+            }
+        }
+
+        #[test]
+        fn an_encrypted_store_does_not_open_without_its_key() {
+            let db = ScratchDb::new("no-key");
+            let (store, _) = Store::open_protected(&db.0, &MemoryKeychain::new()).unwrap();
+            fill(&store);
+            drop(store);
+
+            let missing = Store::open_protected(&db.0, &MemoryKeychain::new()).unwrap_err();
+            assert!(
+                matches!(&missing, Error::Keychain(why) if why.contains("its key is not in")),
+                "{missing}"
+            );
+            let unreachable = Store::open_protected(&db.0, &NoKeychain).unwrap_err();
+            assert!(matches!(unreachable, Error::Keychain(_)), "{unreachable}");
+            let other_key = MemoryKeychain::new();
+            other_key.set(STORE_KEY_ENTRY, &[9u8; 32]).unwrap();
+            let wrong = Store::open_protected(&db.0, &other_key).unwrap_err();
+            assert!(
+                matches!(&wrong, Error::Keychain(why) if why.contains("does not open")),
+                "{wrong}"
+            );
+            assert!(Store::open(&db.0).is_err(), "opened without a key");
+            // None of that touched the file.
+            assert_nothing_readable(&db.0);
+        }
+
+        #[test]
+        fn an_unencrypted_store_is_encrypted_with_everything_in_it() {
+            let db = ScratchDb::new("migrate");
+            let store = Store::open(&db.0).unwrap();
+            fill(&store);
+            assert!(std::fs::read(&db.0).unwrap().starts_with(PLAIN_HEADER));
+            drop(store);
+
+            let keychain = MemoryKeychain::new();
+            let (store, how) = Store::open_protected(&db.0, &keychain).unwrap();
+            assert_eq!(
+                how,
+                StoreProtection {
+                    protection: Protection::Sealed,
+                    encrypted_now: true
+                }
+            );
+            assert_filled(&store);
+            store
+                .put_message("Cg", &msg("101", "Ua", "Cg", 2, "after lunch"), None)
+                .unwrap();
+            assert_eq!(store.search_messages("Cg", "lunch", 10).unwrap().len(), 2);
+            drop(store);
+            assert_nothing_readable(&db.0);
+            assert!(!with_suffix(&db.0, ".encrypting").exists());
+
+            let (store, how) = Store::open_protected(&db.0, &keychain).unwrap();
+            assert!(!how.encrypted_now);
+            assert_eq!(store.search_messages("Cg", "lunch", 10).unwrap().len(), 2);
+        }
+
+        #[test]
+        fn a_store_left_half_encrypted_is_encrypted_again() {
+            let db = ScratchDb::new("half");
+            fill(&Store::open(&db.0).unwrap());
+            std::fs::write(with_suffix(&db.0, ".encrypting"), b"left over").unwrap();
+            let (store, how) = Store::open_protected(&db.0, &MemoryKeychain::new()).unwrap();
+            assert!(how.encrypted_now);
+            assert_filled(&store);
+        }
+
+        #[test]
+        fn without_a_keychain_the_store_stays_unencrypted_until_one_is_there() {
+            let db = ScratchDb::new("plain");
+            let (store, how) = Store::open_protected(&db.0, &NoKeychain).unwrap();
+            assert!(
+                matches!(
+                    &how.protection,
+                    Protection::Plain {
+                        why: Some(KeychainError::Unavailable(_))
+                    }
+                ),
+                "{how:?}"
+            );
+            fill(&store);
+            drop(store);
+            assert!(std::fs::read(&db.0).unwrap().starts_with(PLAIN_HEADER));
+
+            let (store, how) = Store::open_protected(&db.0, &MemoryKeychain::new()).unwrap();
+            assert!(how.protection.is_sealed() && how.encrypted_now);
+            assert_filled(&store);
+        }
+
+        #[test]
+        fn the_login_survives_clearing_and_an_account_switch() {
+            let store = Store::open_in_memory().unwrap();
+            assert_eq!(store.session().unwrap(), None);
+            store.bind_account("u0123").unwrap();
+            fill(&store);
+            store.clear().unwrap();
+            assert!(store.bind_account("u9999").unwrap());
+            assert_eq!(store.session().unwrap(), Some(secret_session()));
+
+            let mut renewed = secret_session();
+            renewed.tokens.access_token = Some("RENEWED".into());
+            store.save_session(&renewed).unwrap();
+            assert_eq!(store.session().unwrap(), Some(renewed));
+            store.remove_session().unwrap();
+            assert_eq!(store.session().unwrap(), None);
+        }
+
+        #[test]
+        fn an_unreadable_login_is_reported_without_quoting_it() {
+            let store = Store::open_in_memory().unwrap();
+            store
+                .with(|c| {
+                    c.execute(
+                        "INSERT INTO login (id, session) VALUES (1, ?1)",
+                        [r#"{"tokens": 5, "note": "ACCESS-TOKEN-QUOTED"}"#],
+                    )
+                })
+                .unwrap();
+            let e = store.session().unwrap_err().to_string();
+            assert!(!e.contains("ACCESS-TOKEN"), "{e}");
+            assert!(e.contains("unreadable"), "{e}");
+        }
+
+        #[test]
+        #[ignore = "uses the system keychain"]
+        fn system_keychain_encrypts_a_store() {
+            let db = ScratchDb::new("system");
+            let keychain = crate::keychain::SystemKeychain;
+            let (store, how) = Store::open_protected(&db.0, &keychain).unwrap();
+            assert!(how.protection.is_sealed(), "{how:?}");
+            fill(&store);
+            drop(store);
+            assert_nothing_readable(&db.0);
+            let (store, _) = Store::open_protected(&db.0, &keychain).unwrap();
+            assert_filled(&store);
         }
     }
 }

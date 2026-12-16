@@ -334,7 +334,7 @@ impl Client {
     pub fn load_e2ee_keys(&self, keys: &[E2eeKey]) -> Result<()> {
         let mut loaded = BTreeMap::new();
         for k in keys {
-            let h = self.with_ltsm(|l| l.load_e2ee_key(&b64(&k.exported)?).map_err(Error::from))?;
+            let h = self.in_ltsm(|l| l.load_e2ee_key(&b64(&k.exported)?).map_err(Error::from))?;
             loaded.insert(k.key_id as i64, h);
         }
         let old = {
@@ -342,7 +342,7 @@ impl Client {
             st.exported = keys.to_vec();
             std::mem::replace(&mut st.my_keys, loaded)
         };
-        self.with_ltsm(|l| old.into_values().try_for_each(|h| l.release_key(h)))?;
+        self.in_ltsm(|l| old.into_values().try_for_each(|h| l.release_key(h)))?;
         Ok(())
     }
 
@@ -396,7 +396,7 @@ impl Client {
         if self.my_mid().as_deref() == Some(mid) {
             let own = self.e2ee().my_keys.get(&key_id).copied();
             if let Some(h) = own {
-                let key = self.with_ltsm(|l| l.public_key(h))?;
+                let key = self.in_ltsm(|l| l.public_key(h))?;
                 self.e2ee()
                     .public_keys
                     .insert((mid.to_owned(), key_id), key.clone());
@@ -447,7 +447,7 @@ impl Client {
             }
         };
         let (my_key_id, my) = self.latest_key()?;
-        let channel = self.with_ltsm(|l| l.create_channel(my, &key))?;
+        let channel = self.in_ltsm(|l| l.create_channel(my, &key))?;
         let peer = Peer {
             my_key_id,
             key_id,
@@ -470,7 +470,7 @@ impl Client {
         };
         match existing {
             Some(p) => {
-                self.with_ltsm(|l| l.release_channel(channel))?;
+                self.in_ltsm(|l| l.release_channel(channel))?;
                 Ok(p)
             }
             None => Ok(peer),
@@ -486,7 +486,7 @@ impl Client {
             let groups: Vec<KeyHandle> = keys.iter().filter_map(|k| st.group_keys.remove(k)).collect();
             (st.peers.remove(chat), groups)
         };
-        let _ = self.with_ltsm(|l| -> crate::ltsm::Result<()> {
+        let _ = self.in_ltsm(|l| -> crate::ltsm::Result<()> {
             if let Some(p) = peer {
                 l.release_channel(p.channel)?;
             }
@@ -505,7 +505,7 @@ impl Client {
             .user_public_key(str_field(gsk, "creator")?, int_field(gsk, "creatorKeyId")?)
             .await?;
         let wrapped = b64(str_field(gsk, "encryptedSharedKey")?)?;
-        let handle = self.with_ltsm(|l| -> crate::ltsm::Result<KeyHandle> {
+        let handle = self.in_ltsm(|l| -> crate::ltsm::Result<KeyHandle> {
             let ch = l.create_channel(mine, &creator_pub)?;
             let k = l.unwrap_group_shared_key(ch, &wrapped);
             l.release_channel(ch)?;
@@ -535,7 +535,7 @@ impl Client {
         };
         match replaced {
             Some(existing) => {
-                self.with_ltsm(|l| l.release_key(handle))?;
+                self.in_ltsm(|l| l.release_key(handle))?;
                 Ok((existing, gkid))
             }
             None => Ok((handle, gkid)),
@@ -594,7 +594,7 @@ impl Client {
                 member_keys.push(b64(data)?);
             }
         }
-        let wrapped = self.with_ltsm(|l| -> crate::ltsm::Result<Vec<String>> {
+        let wrapped = self.in_ltsm(|l| -> crate::ltsm::Result<Vec<String>> {
             let shared = l.generate_curve_key()?;
             let mut out = Vec::new();
             for pk in &member_keys {
@@ -641,7 +641,7 @@ impl Client {
                 return Ok(None);
             }
             let (kid, mine) = self.latest_key()?;
-            let ch = self.with_ltsm(|l| -> crate::ltsm::Result<_> {
+            let ch = self.in_ltsm(|l| -> crate::ltsm::Result<_> {
                 let my_pub = l.public_key(mine)?;
                 l.create_channel(gk, &my_pub)
             })?;
@@ -654,7 +654,7 @@ impl Client {
             (p.channel, false, p.spec_version, p.my_key_id, p.key_id)
         };
         let seq = self.next_e2ee_seq();
-        let sealed = self.with_ltsm(|l| -> Result<Value> {
+        let sealed = self.in_ltsm(|l| -> Result<Value> {
             let r = match spec {
                 1 => l.encrypt_v1(channel, &plaintext).map(|ct| (1u8, ct)),
                 2 => l
@@ -809,7 +809,7 @@ impl Client {
             )
         };
         let plaintext = self
-            .with_ltsm(|l| -> crate::ltsm::Result<Vec<u8>> {
+            .try_with_ltsm(|l| -> crate::ltsm::Result<Vec<u8>> {
                 let ch = l.create_channel(ours, &peer_pub)?;
                 let r = if version == 1 {
                     l.decrypt_v1(ch, &ct)
@@ -820,6 +820,7 @@ impl Client {
                 l.release_channel(ch)?;
                 r
             })
+            .map_err(|e| Error::e2ee(Kind::DecryptionFailed, e.to_string()))?
             .map_err(|e| Error::e2ee(Kind::DecryptionFailed, e.0))?;
         let out = apply_plaintext(m, &deserialize_plaintext(&plaintext));
         if !m.id.is_empty() {
@@ -1046,6 +1047,7 @@ mod key_cache_tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(not(feature = "ltsm-tests"), ignore = "needs ltsm.wasm")]
     async fn an_old_group_key_for_history_does_not_become_the_sending_key() {
         let server = MockServer::start().await;
         let c = client(&server);
@@ -1071,6 +1073,7 @@ mod key_cache_tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(not(feature = "ltsm-tests"), ignore = "needs ltsm.wasm")]
     async fn concurrent_negotiations_leave_every_channel_usable() {
         let server = MockServer::start().await;
         let c = client(&server);
@@ -1096,6 +1099,7 @@ mod key_cache_tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(not(feature = "ltsm-tests"), ignore = "needs ltsm.wasm")]
     async fn an_unsupported_group_spec_frees_its_channel() {
         let server = MockServer::start().await;
         let c = client(&server);

@@ -385,11 +385,14 @@ async fn state_survives_restart() {
     let dir = std::env::temp_dir().join(format!("rune-restart-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("session.json");
-    Session::from_client(&c).save(&file).unwrap();
+    // Sealed with a keychain of this test's own, leaving the system's alone.
+    let keys = rune::SessionKeys::new(rune::keychain::MemoryKeychain::new());
+    Session::from_client(&c).save_with(&file, &keys).unwrap();
     drop(c);
 
-    let restored = Session::load(&file)
+    let restored = Session::load_with(&file, &keys)
         .unwrap()
+        .0
         .into_client(Config {
             gateway: server.uri(),
             ..Config::default()

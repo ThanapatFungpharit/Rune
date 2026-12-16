@@ -11,10 +11,11 @@ developed by, affiliated with, or endorsed by LY Corporation, and using it
 may conflict with LINE's Terms of Use.
 .PP
 .I SESSION
-is the saved login. When it does not exist,
+names where you are logged in; the login itself (your tokens and Letter
+Sealing keys) is kept in the encrypted store beside it, \fISESSION\fR with
+\fB.db\fR (see \fBFILES\fR). With no login,
 .B rune-tui
-logs in by QR code (scan it with the LINE app) and writes it, mode 0600.
-It holds your tokens and Letter Sealing keys: keep it private.
+logs in by QR code (scan it with the LINE app).
 .PP
 Inside the app, \fBCtrl\-x\fR opens the main menu and \fB?\fR lists the keys
 of the screen you are on.
@@ -40,11 +41,12 @@ Glyphs for text pictures:
 Leave the mouse to the terminal (for text selection).
 .TP
 .BI \-\-db " PATH"
-The local message store (default: \fISESSION\fR with the extension
-\fB.db\fR).
+The local store, which holds the login and the messages (default:
+\fISESSION\fR with the extension \fB.db\fR).
 .TP
 .B \-\-no\-store
-Keep nothing on disk (an in-memory store).
+Keep no messages on disk (an in-memory store); the login is kept in the
+\fISESSION\fR file.
 .TP
 .BI \-\-log " PATH"
 Append diagnostics to \fIPATH\fR (mode 0600). \fBRUST_LOG\fR sets the
@@ -66,12 +68,22 @@ Show the options.
 Show the version.
 .SH FILES
 .TP
-.I $XDG_DATA_HOME/rune/accounts/<account>/session.json
-The default account login (\fI~/.local/share/rune/accounts/\fR when
-\fBXDG_DATA_HOME\fR is unset). Legacy sessions are migrated on first use.
-.TP
 .I $XDG_DATA_HOME/rune/accounts/<account>/session.db
-That account's local message store: chats, decrypted messages, contacts, settings.
+That account's local store: your login (tokens and Letter Sealing keys), chats,
+decrypted messages, contacts, settings. The whole file is encrypted
+(SQLCipher) with a key kept in the system keychain (the macOS Keychain,
+Windows Credential Manager, or the Secret Service on Linux, service
+\fBrune\fR, entry \fBstore-key\fR); where there is none it is
+unencrypted and readable only by you. An unencrypted store is encrypted at
+the next start that gets a key. Accounts are chosen in the main menu;
+legacy sessions are migrated into an account directory on first use.
+.TP
+.I $XDG_DATA_HOME/rune/accounts/<account>/session.json
+The account's \fISESSION\fR path (\fI~/.local/share/rune/accounts/\fR when
+\fBXDG_DATA_HOME\fR is unset); the store is \fISESSION\fR
+with \fB.db\fR. A session file left by an older version is moved into the
+store at the next start and removed. With \fB\-\-no\-store\fR the login is
+kept here instead, encrypted with its own keychain key.
 .TP
 .I $XDG_DATA_HOME/rune/ltsm.wasm
 LINE's secure module, which signs every request. It is not distributed with
@@ -100,6 +112,11 @@ cache is \fI%LOCALAPPDATA%\\rune\\cache\fR, \fIkeys.json\fR is in
 .TP
 .B RUNE_LTSM
 Path of \fIltsm.wasm\fR; when set, nowhere else is searched.
+.TP
+.B RUNE_NO_KEYCHAIN
+When set (and not \fB0\fR), the system keychain is not used: a new store or
+session file is unencrypted and readable only by you. One that is already
+encrypted cannot be opened then.
 .TP
 .B RUST_LOG
 Log level for \fB\-\-log\fR, for example \fBrune=debug\fR.

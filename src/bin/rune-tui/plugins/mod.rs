@@ -20,6 +20,13 @@
 //!                  the old one, then swapped in; or kept waiting (`Update`)
 //! ```
 //!
+//! A running plugin's sandbox lives on a thread of its own ([`Worker`]):
+//! events are queued to it in order and its replies come back through
+//! [`Plugins::collect`] (the app is woken by the callback given to
+//! [`Plugins::on_reply`]), so a slow plugin never holds up the screen. Only
+//! stopping a plugin (disable, restart, reload, quit) waits for it, at most
+//! [`Plugins::shutdown_wait`], so its `shutdown` can save its data.
+//!
 //! Nothing is executed unless the user enabled the plugin and approved
 //! exactly this module (by SHA-256) with exactly these permissions — or
 //! turned on *Load new versions automatically* for it, which approves a
@@ -37,6 +44,8 @@ pub mod watch;
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use rune::store::Store;
@@ -48,7 +57,7 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 pub use rune_plugin::proto::{ChatKind, ChatRef, LineStyle, MessageInfo};
-use runtime::{Limits, Sandbox};
+use runtime::{Budget, Limits, Sandbox};
 
 /// The API this host speaks.
 pub const HOST_API: ApiVersion = rune_plugin::API_VERSION;
@@ -73,6 +82,9 @@ const VIEW_LINES: usize = 2000;
 const LINE_CHARS: usize = 500;
 const FORM_FIELDS: usize = 8;
 const MESSAGE_CHARS: usize = 5000;
+/// Background events waiting for a plugin that has not caught up; more
+/// are dropped until it has.
+const BACKGROUND_QUEUE: usize = 32;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum State {
@@ -153,7 +165,12 @@ pub struct Entry {
     /// The files as last read from disk, to tell a real change from a
     /// repeated look ([`Plugins::refresh`]).
     seen: Option<Seen>,
-    sandbox: Option<Sandbox>,
+    /// The thread running its sandbox; `Some` while the plugin runs.
+    worker: Option<Worker>,
+    /// Calls handed to the worker whose replies have not been handled.
+    in_flight: usize,
+    /// Background events were dropped since it last caught up.
+    behind: bool,
     config: Map<String, Value>,
     timers: Vec<Timer>,
     sends: VecDeque<Instant>,
@@ -191,7 +208,9 @@ impl Entry {
             hash: f.hash,
             source: f.source,
             update: None,
-            sandbox: None,
+            worker: None,
+            in_flight: 0,
+            behind: false,
             config: Map::new(),
             timers: Vec::new(),
             sends: VecDeque::new(),
@@ -214,7 +233,9 @@ impl Entry {
             source: None,
             update: None,
             seen: None,
-            sandbox: None,
+            worker: None,
+            in_flight: 0,
+            behind: false,
             config: Map::new(),
             timers: Vec::new(),
             sends: VecDeque::new(),
@@ -241,7 +262,10 @@ impl Entry {
     }
 
     fn stop(&mut self) {
-        self.sandbox = None;
+        // Dropping the worker tells its thread to skip what is queued and end.
+        self.worker = None;
+        self.in_flight = 0;
+        self.behind = false;
         self.timers.clear();
         self.sends.clear();
         self.generation += 1;
@@ -326,6 +350,93 @@ pub enum Effect {
         chat: String,
         text: String,
     },
+}
+
+/// One event for a plugin's worker thread.
+struct Call {
+    input: Vec<u8>,
+    budget: Budget,
+    mode: Mode,
+    generation: u64,
+}
+
+/// A plugin's answer to one [`Call`], back from its worker thread.
+struct Reply {
+    plugin: String,
+    generation: u64,
+    mode: Mode,
+    result: Result<Vec<u8>, String>,
+}
+
+/// The thread a running plugin's sandbox lives on; it handles the plugin's
+/// events one at a time, in the order they were sent.
+struct Worker {
+    calls: mpsc::Sender<Call>,
+    /// Set when the plugin is being stopped: the thread skips queued events
+    /// (all but `shutdown`) and ends.
+    stopping: Arc<AtomicBool>,
+}
+
+impl Worker {
+    fn spawn(plugin: &str, mut sandbox: Sandbox, sink: ReplySink) -> Result<Worker, String> {
+        let (calls, queue) = mpsc::channel::<Call>();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let stop_requested = Arc::clone(&stopping);
+        let plugin_id = plugin.to_owned();
+        std::thread::Builder::new()
+            .name(format!("plugin-{plugin}"))
+            .spawn(move || {
+                while let Ok(call) = queue.recv() {
+                    if stop_requested.load(Ordering::Acquire) && call.mode != Mode::ShuttingDown {
+                        continue;
+                    }
+                    let result = sandbox.call(&call.input, call.budget);
+                    // A sandbox that failed must not be used again.
+                    let last = result.is_err() || call.mode == Mode::ShuttingDown;
+                    sink.post(Reply {
+                        plugin: plugin_id.clone(),
+                        generation: call.generation,
+                        mode: call.mode,
+                        result,
+                    });
+                    if last {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| format!("could not start its thread: {e}"))?;
+        Ok(Worker { calls, stopping })
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.stopping.store(true, Ordering::Release);
+    }
+}
+
+/// Where workers post their replies, and how the app hears of them.
+#[derive(Clone)]
+struct ReplySink {
+    replies: mpsc::Sender<Reply>,
+    /// A wake-up was sent and [`Plugins::collect`] has not run since.
+    wake_pending: Arc<AtomicBool>,
+    wake: Arc<Mutex<Option<Waker>>>,
+}
+
+type Waker = Box<dyn Fn() + Send>;
+
+impl ReplySink {
+    fn post(&self, reply: Reply) {
+        if self.replies.send(reply).is_err() {
+            return; // the host is gone (quitting)
+        }
+        if !self.wake_pending.swap(true, Ordering::AcqRel)
+            && let Some(wake) = self.wake.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+        {
+            wake();
+        }
+    }
 }
 
 /// Compile and start one plugin, off the UI thread ([`LoadJob::run`]).
@@ -573,6 +684,9 @@ pub struct Plugins {
     /// `/name`s rune itself handles.
     reserved: &'static [&'static str],
     host: String,
+    /// Replies from the workers, handled by [`collect`](Self::collect).
+    replies: mpsc::Receiver<Reply>,
+    sink: ReplySink,
 }
 
 impl Plugins {
@@ -582,6 +696,7 @@ impl Plugins {
         safe_mode: bool,
         reserved: &'static [&'static str],
     ) -> Self {
+        let (reply_sender, replies) = mpsc::channel();
         Plugins {
             store,
             dir,
@@ -590,7 +705,56 @@ impl Plugins {
             limits: Limits::default(),
             reserved,
             host: format!("rune-tui {}", env!("CARGO_PKG_VERSION")),
+            replies,
+            sink: ReplySink {
+                replies: reply_sender,
+                wake_pending: Arc::new(AtomicBool::new(false)),
+                wake: Arc::new(Mutex::new(None)),
+            },
         }
+    }
+
+    /// Called (from a worker thread) when replies are waiting for
+    /// [`collect`](Self::collect); once until `collect` runs.
+    pub fn on_reply(&self, wake: impl Fn() + Send + 'static) {
+        *self.sink.wake.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(wake));
+        if self.sink.wake_pending.load(Ordering::Acquire)
+            && let Some(wake) = self.sink.wake.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+        {
+            wake();
+        }
+    }
+
+    /// Handle the replies that arrived: the effects of the plugins' actions.
+    pub fn collect(&mut self) -> Vec<Effect> {
+        self.sink.wake_pending.store(false, Ordering::Release);
+        let mut fx = Vec::new();
+        while let Ok(reply) = self.replies.try_recv() {
+            fx.extend(self.handle(reply));
+        }
+        fx
+    }
+
+    /// Wait until every running plugin has answered everything sent to it,
+    /// and handle the replies (tests).
+    #[cfg(test)]
+    pub fn settle(&mut self) -> Vec<Effect> {
+        let mut fx = Vec::new();
+        while self.entries.iter().any(|e| e.worker.is_some() && e.in_flight > 0) {
+            let reply = self
+                .replies
+                .recv_timeout(Duration::from_secs(30))
+                .expect("plugins answer within 30 s");
+            fx.extend(self.handle(reply));
+        }
+        fx.extend(self.collect());
+        fx
+    }
+
+    /// How long stopping plugins waits for them: the event one may be in
+    /// the middle of, then its `shutdown`.
+    pub fn shutdown_wait(&self) -> Duration {
+        self.limits.interactive.time + self.limits.background.time + 5 * runtime::TICK
     }
 
     #[cfg(test)]
@@ -761,7 +925,14 @@ impl Plugins {
             ));
             return vec![Effect::Status(format!("plugin {name} is incompatible"))];
         }
-        e.sandbox = Some(sandbox);
+        match Worker::spawn(&e.id, sandbox, self.sink.clone()) {
+            Ok(worker) => e.worker = Some(worker),
+            Err(why) => {
+                tracing::warn!("{}: {why}", e.id);
+                e.state = State::Failed(why.clone());
+                return vec![Effect::Status(format!("plugin {name} failed to start: {why}"))];
+            }
+        }
         e.state = State::Active;
         self.init(i)
     }
@@ -770,7 +941,7 @@ impl Plugins {
     /// keep the old one and say why.
     fn swapped(&mut self, i: usize, next: Box<Next>, result: Result<Sandbox, LoadFailure>) -> Vec<Effect> {
         let e = &mut self.entries[i];
-        if e.sandbox.is_none() {
+        if e.worker.is_none() {
             return Vec::new();
         }
         let name = e.name().to_owned();
@@ -808,7 +979,18 @@ impl Plugins {
         e.hash = Some(hash);
         e.source = source;
         e.update = None;
-        e.sandbox = Some(sandbox);
+        match Worker::spawn(&e.id, sandbox, self.sink.clone()) {
+            Ok(worker) => e.worker = Some(worker),
+            Err(why) => {
+                tracing::warn!("{}: {why}", e.id);
+                e.state = State::Failed(why.clone());
+                fx.push(Effect::Status(format!(
+                    "plugin {} failed to start: {why}",
+                    e.name()
+                )));
+                return fx;
+            }
+        }
         e.state = State::Active;
         fx.push(Effect::Status(format!("reloaded {} {version}", e.name())));
         fx.extend(self.init(i));
@@ -830,7 +1012,8 @@ impl Plugins {
             data,
             host: self.host.clone(),
         };
-        fx.extend(self.send(i, init));
+        // Starting up may take more than a background event.
+        fx.extend(self.send_as(i, init, Mode::Background, self.limits.interactive));
         fx
     }
 
@@ -906,10 +1089,7 @@ impl Plugins {
 
     /// Stop a running plugin after its `shutdown`.
     fn deactivate(&mut self, i: usize) -> Vec<Effect> {
-        let mut fx = Vec::new();
-        if self.entries[i].sandbox.is_some() {
-            fx = self.send_as(i, Event::Shutdown, Mode::ShuttingDown);
-        }
+        let mut fx = self.shut_down(&[i]);
         let e = &mut self.entries[i];
         e.stop();
         fx.push(Effect::CloseView {
@@ -936,14 +1116,77 @@ impl Plugins {
         (fx, job)
     }
 
-    /// Quitting: every plugin's `shutdown`; only storage writes count.
+    /// Quitting: every plugin's `shutdown` (all at once); only storage
+    /// writes count.
     pub fn shutdown_all(&mut self) {
-        for i in 0..self.entries.len() {
-            if self.entries[i].sandbox.is_some() {
-                self.send_as(i, Event::Shutdown, Mode::ShuttingDown);
-                self.entries[i].stop();
+        let running: Vec<usize> = (0..self.entries.len())
+            .filter(|&i| self.entries[i].worker.is_some())
+            .collect();
+        self.shut_down(&running);
+        for i in running {
+            self.entries[i].stop();
+        }
+    }
+
+    /// Give each of these running plugins its `shutdown`, skipping the
+    /// events still queued for it, and wait for the answers (at most
+    /// [`shutdown_wait`](Self::shutdown_wait) in all), so what they store
+    /// is stored before anything else happens. Replies of other plugins
+    /// that arrive meanwhile are handled too. The plugins keep their
+    /// workers: the caller stops them.
+    fn shut_down(&mut self, indices: &[usize]) -> Vec<Effect> {
+        let mut waiting: Vec<(String, u64)> = Vec::new();
+        for &i in indices {
+            let env = Envelope {
+                now: chrono::Utc::now().timestamp_millis(),
+                event: Event::Shutdown,
+            };
+            let input = serde_json::to_vec(&env).expect("events serialize");
+            let budget = self.limits.background;
+            let e = &mut self.entries[i];
+            let Some(worker) = &e.worker else {
+                continue;
+            };
+            worker.stopping.store(true, Ordering::Release);
+            let call = Call {
+                input,
+                budget,
+                mode: Mode::ShuttingDown,
+                generation: e.generation,
+            };
+            // A failed send: the worker already ended (it failed; its
+            // reply says why).
+            if worker.calls.send(call).is_ok() {
+                e.in_flight += 1;
+                waiting.push((e.id.clone(), e.generation));
             }
         }
+        let give_up = Instant::now() + self.shutdown_wait();
+        let mut fx = Vec::new();
+        loop {
+            waiting.retain(|(id, generation)| {
+                self.get(id)
+                    .is_some_and(|e| e.generation == *generation && e.worker.is_some())
+            });
+            let Some(time_left) = give_up
+                .checked_duration_since(Instant::now())
+                .filter(|_| !waiting.is_empty())
+            else {
+                break;
+            };
+            let Ok(reply) = self.replies.recv_timeout(time_left) else {
+                continue;
+            };
+            if reply.mode == Mode::ShuttingDown {
+                let answered = (reply.plugin.clone(), reply.generation);
+                waiting.retain(|w| *w != answered);
+            }
+            fx.extend(self.handle(reply));
+        }
+        for (id, _) in waiting {
+            tracing::warn!("{id}: no answer to shutdown in time; whatever it stores now is dropped");
+        }
+        fx
     }
 
     /// Delete a plugin's settings, approval and data. An installed plugin
@@ -1036,7 +1279,7 @@ impl Plugins {
         self.store
             .set(&approved_key(id), &fingerprint_of(&manifest, &hash))
             .map_err(|e| e.to_string())?;
-        if self.entries[i].sandbox.is_some() {
+        if self.entries[i].worker.is_some() {
             Ok(self.swap(i, *manifest, hash, source))
         } else {
             self.entries[i].manifest = Some(*manifest);
@@ -1109,13 +1352,13 @@ impl Plugins {
             // The same plugin; at most its source record changed (pinned,
             // or following something else at the same commit).
             let e = &mut self.entries[i];
-            if e.update.is_none() || e.sandbox.is_none() {
+            if e.update.is_none() || e.worker.is_none() {
                 e.source = seen.source.clone();
             }
             e.seen = Some(seen);
             return (Vec::new(), None);
         }
-        if self.entries[i].sandbox.is_some() {
+        if self.entries[i].worker.is_some() {
             return self.changed_while_running(i, found);
         }
         // Not running: take the new files and decide again (a failed plugin
@@ -1210,7 +1453,7 @@ impl Plugins {
     /// settings or data.
     fn removed(&mut self, i: usize) -> Vec<Effect> {
         let name = self.entries[i].name().to_owned();
-        let running = self.entries[i].sandbox.is_some();
+        let running = self.entries[i].worker.is_some();
         let mut fx = self.deactivate(i);
         let id = self.entries[i].id.clone();
         if self.remembered(&id) {
@@ -1286,7 +1529,7 @@ impl Plugins {
     /// Current settings of any installed plugin (running or not).
     pub fn config(&self, id: &str) -> Map<String, Value> {
         match self.index(id) {
-            Some(i) if self.entries[i].sandbox.is_some() => self.entries[i].config.clone(),
+            Some(i) if self.entries[i].worker.is_some() => self.entries[i].config.clone(),
             Some(i) => self.load_config(i),
             None => Map::new(),
         }
@@ -1323,7 +1566,7 @@ impl Plugins {
     fn config_changed(&mut self, i: usize) -> Result<Vec<Effect>, String> {
         let config = self.load_config(i);
         self.entries[i].config = config.clone();
-        if self.entries[i].sandbox.is_none() {
+        if self.entries[i].worker.is_none() {
             return Ok(Vec::new());
         }
         Ok(self.send(i, Event::ConfigChanged { config }))
@@ -1345,7 +1588,7 @@ impl Plugins {
     /// Delete the plugin's stored data (a running plugin is restarted
     /// afterwards so it does not keep a stale copy).
     pub fn clear_data(&mut self, id: &str) -> (Vec<Effect>, Option<LoadJob>) {
-        let running = self.get(id).is_some_and(|e| e.sandbox.is_some());
+        let running = self.get(id).is_some_and(|e| e.worker.is_some());
         let mut fx = Vec::new();
         if running && let Some(i) = self.index(id) {
             fx = self.deactivate(i);
@@ -1371,7 +1614,7 @@ impl Plugins {
             return None;
         }
         self.entries.iter().position(|e| {
-            e.sandbox.is_some()
+            e.worker.is_some()
                 && e.manifest
                     .as_ref()
                     .is_some_and(|m| m.commands.iter().any(|c| c.name == name))
@@ -1380,7 +1623,7 @@ impl Plugins {
 
     fn key_owner(&self, c: char) -> Option<usize> {
         self.entries.iter().position(|e| {
-            e.sandbox.is_some()
+            e.worker.is_some()
                 && e.manifest
                     .as_ref()
                     .is_some_and(|m| m.keys.iter().any(|k| k.alt_char() == Some(c)))
@@ -1431,7 +1674,7 @@ impl Plugins {
     /// To one plugin, by id, if it is running.
     pub fn deliver(&mut self, id: &str, ev: Event) -> Vec<Effect> {
         match self.index(id) {
-            Some(i) if self.entries[i].sandbox.is_some() => self.send(i, ev),
+            Some(i) if self.entries[i].worker.is_some() => self.send(i, ev),
             _ => Vec::new(),
         }
     }
@@ -1448,7 +1691,7 @@ impl Plugins {
     fn broadcast(&mut self, need: Permission, ev: Event) -> Vec<Effect> {
         let mut fx = Vec::new();
         for i in 0..self.entries.len() {
-            if self.entries[i].sandbox.is_some() && self.entries[i].has(need) {
+            if self.entries[i].worker.is_some() && self.entries[i].has(need) {
                 fx.extend(self.send(i, ev.clone()));
             }
         }
@@ -1459,7 +1702,7 @@ impl Plugins {
     pub fn next_timer(&self) -> Option<Instant> {
         self.entries
             .iter()
-            .filter(|e| e.sandbox.is_some())
+            .filter(|e| e.worker.is_some())
             .flat_map(|e| e.timers.iter().map(|t| t.at))
             .min()
     }
@@ -1484,7 +1727,7 @@ impl Plugins {
                 }
             });
             for id in due {
-                if self.entries[i].sandbox.is_none() {
+                if self.entries[i].worker.is_none() {
                     break; // failed on an earlier timer
                 }
                 fx.extend(self.send(i, Event::Timer { id }));
@@ -1497,7 +1740,7 @@ impl Plugins {
     pub fn commands_help(&self) -> Vec<(String, String)> {
         let mut out = Vec::new();
         for (i, e) in self.entries.iter().enumerate() {
-            let Some(m) = e.manifest.as_ref().filter(|_| e.sandbox.is_some()) else {
+            let Some(m) = e.manifest.as_ref().filter(|_| e.worker.is_some()) else {
                 continue;
             };
             for c in &m.commands {
@@ -1518,7 +1761,7 @@ impl Plugins {
     pub fn keys_help(&self) -> Vec<(String, String)> {
         let mut out = Vec::new();
         for (i, e) in self.entries.iter().enumerate() {
-            let Some(m) = e.manifest.as_ref().filter(|_| e.sandbox.is_some()) else {
+            let Some(m) = e.manifest.as_ref().filter(|_| e.worker.is_some()) else {
                 continue;
             };
             for k in &m.keys {
@@ -1532,29 +1775,72 @@ impl Plugins {
 
     // -- calling a plugin ------------------------------------------------------------
 
+    /// Queue an event for a running plugin. What it does comes later,
+    /// through [`collect`](Self::collect); the effects returned now are only
+    /// the host's own (a plugin too busy for more background events).
     fn send(&mut self, i: usize, ev: Event) -> Vec<Effect> {
-        let mode = if ev.is_interactive() {
-            Mode::Interactive
+        if ev.is_interactive() {
+            self.send_as(i, ev, Mode::Interactive, self.limits.interactive)
         } else {
-            Mode::Background
-        };
-        self.send_as(i, ev, mode)
+            self.send_as(i, ev, Mode::Background, self.limits.background)
+        }
     }
 
-    fn send_as(&mut self, i: usize, ev: Event, mode: Mode) -> Vec<Effect> {
+    fn send_as(&mut self, i: usize, ev: Event, mode: Mode, budget: Budget) -> Vec<Effect> {
+        let e = &mut self.entries[i];
+        let Some(worker) = &e.worker else {
+            return Vec::new();
+        };
+        if mode == Mode::Background && e.in_flight >= BACKGROUND_QUEUE {
+            tracing::debug!("{}: busy; dropped a background event", e.id);
+            if e.behind {
+                return Vec::new();
+            }
+            e.behind = true;
+            return vec![self.refused(
+                i,
+                "is busy and has not caught up; skipping messages and timers until it has",
+            )];
+        }
         let env = Envelope {
             now: chrono::Utc::now().timestamp_millis(),
             event: ev,
         };
-        let input = serde_json::to_vec(&env).expect("events serialize");
-        let Some(sandbox) = self.entries[i].sandbox.as_mut() else {
+        let call = Call {
+            input: serde_json::to_vec(&env).expect("events serialize"),
+            budget,
+            mode,
+            generation: e.generation,
+        };
+        // A failed send: the worker already ended (it failed; its reply,
+        // waiting to be collected, says why).
+        if worker.calls.send(call).is_ok() {
+            e.in_flight += 1;
+        }
+        Vec::new()
+    }
+
+    /// One reply from a worker: the plugin's actions, checked, or its failure.
+    fn handle(&mut self, reply: Reply) -> Vec<Effect> {
+        let Some(i) = self.index(&reply.plugin) else {
             return Vec::new();
         };
-        let reply = match sandbox.call(&input) {
-            Ok(r) => r,
-            Err(why) => return self.fail(i, why),
-        };
-        let actions = match serde_json::from_slice::<Value>(&reply) {
+        let e = &mut self.entries[i];
+        if e.generation != reply.generation || e.worker.is_none() {
+            return Vec::new(); // for a plugin since stopped or restarted
+        }
+        e.in_flight = e.in_flight.saturating_sub(1);
+        if e.in_flight == 0 {
+            e.behind = false;
+        }
+        match reply.result {
+            Ok(bytes) => self.apply_reply(i, &bytes, reply.mode),
+            Err(why) => self.fail(i, why),
+        }
+    }
+
+    fn apply_reply(&mut self, i: usize, reply: &[u8], mode: Mode) -> Vec<Effect> {
+        let actions = match serde_json::from_slice::<Value>(reply) {
             Ok(Value::Object(mut o)) => match o.remove("actions") {
                 Some(Value::Array(a)) => a,
                 None => Vec::new(),

@@ -17,7 +17,8 @@ cargo build                                    # library + CLI example
 cargo build --release --features tui --bin rune-tui
 cargo clippy --all-targets --features tui      # kept at zero warnings
 cargo fmt                                      # rustfmt.toml: max_width = 110
-cargo test --features tui                      # unit, mock-gateway, signing vectors (no network)
+cargo test --features tui                      # unit, mock-gateway, UI (no network, no ltsm.wasm: FakeSigner)
+cargo test --features tui,ltsm-tests          # + the tests that run ltsm.wasm (signing vectors, E2EE, QR login)
 cargo test --test client_mock must_refresh     # one integration test by name filter
 cargo test --lib media::                       # unit tests of one module
 cargo test --features tui plugins::            # plugin host: discovery, lifecycle, sandbox failures
@@ -27,10 +28,12 @@ cargo test --features tui plugins::            # plugin host: discovery, lifecyc
 scripts/plugin.sh build plugins/snippets       # rebuild snippets.wasm (host tests use it; needs wasm32-unknown-unknown)
 make install [PREFIX=~/.local] [DESTDIR=]      # rune-tui + man page + desktop entry + icon (packaging/); make uninstall
 make dist                                      # scripts/dist.sh: dist/rune-tui-<target>.tar.gz + .sha256 (stripped)
+make check                                     # all of the above checks: fmt, clippy, every crate's tests
 ./install.sh --archive dist/rune-tui-<target>.tar.gz --prefix /tmp/p   # the prebuilt installer, offline; --uninstall
 ```
 
-Releases: a pushed tag `vX.Y.Z` (must equal `Cargo.toml`'s version; a `-suffix` makes it a pre-release) runs `.github/workflows/release.yml`:
+Workflow actions are pinned to full commit SHAs with the version in a comment (`@<sha> # v7.0.1`);
+update both together. Releases: a pushed tag `vX.Y.Z` (must equal `Cargo.toml`'s version; a `-suffix` makes it a pre-release) runs `.github/workflows/release.yml`:
 native builds for x86_64/aarch64 Linux (Ubuntu 22.04: glibc 2.35) and macOS (11.0+), each test-installed
 with `install.sh`, published with `SHA256SUMS` and `install.sh`. Archive names carry no version (so
 `releases/latest/download/` works); their folder is a prefix tree made by `make install PREFIX= DESTDIR=…`,
@@ -57,6 +60,12 @@ start, before the `ltsm.wasm` check. Existing `session.json` files are migrated
 into account directories on first use; the active account is remembered under
 `accounts/active-account`.
 
+Tests that run `ltsm.wasm` (`tests/ltsm.rs`, `e2ee::key_cache_tests`, QR login in `client_mock`) carry
+`#[cfg_attr(not(feature = "ltsm-tests"), ignore = "needs ltsm.wasm")]`: without the feature they are
+reported as ignored. Every other test builds its client with `Client::with_signer(…, FakeSigner)` (the
+TUI's `tests::test_client`) and must not need the file; mocks compare `x-hmac` with
+`FakeSigner::signature`. CI runs with `ltsm-tests` when it can get the 3.7.2 wasm.
+
 Opt-in (`#[ignore]`) tests need a real logged-in `session.json` (never committed)
 because `ltsm.wasm` rejects made-up mids — real-format mids are MAC-protected:
 
@@ -81,7 +90,7 @@ the 2.3 MB wasm unoptimized takes ~15 s per `Ltsm::new()`.
 
 **Signing / crypto via LINE's own wasm.** Every gateway request needs an
 `X-Hmac` computed inside LINE's `ltsm.wasm`, which is never shipped: `src/ltsm/locate.rs` finds the
-user's own copy at run time (`$RUNE_LTSM`, `~/.local/share/rune/`, `./assets/` — gitignored, the tests use it —
+user's own copy at run time (`$RUNE_LTSM`, `~/.local/share/rune/`, `./assets/` — gitignored, the `ltsm-tests` use it —
 then installed Chrome-family extensions), accepting only sha256 `58bb4e18…`; `rune-tui` shows `WasmProblem::help` and exits without it.
 `src/ltsm/runtime.rs` hosts it in wasmtime by re-implementing the 40 minified
 Emscripten imports from `ltsmSandbox.js` (`a.a`…`a.N`): syscall stubs,
@@ -96,8 +105,12 @@ created during the call (C++ destructors never run).
 
 **Request path.** `Client` (cheap `Clone`, `Arc<Transport>`) → `Transport::call`:
 `POST /api/<ns>/thrift/<Ns>/<Svc>/<method>` with a JSON array of positional args,
-signed over the exact bytes sent, re-signed on every retry/replay because the
-key depends on the access token. Responses must be `{"message":"OK","data":…}`;
+signed over the exact bytes sent (`Transport`'s `signer::Signer`: `LtsmSigner` for `Client::new`/`with_tokens`,
+any signer for `Client::with_signer`; the client's one `Ltsm` sits in `signer::SharedLtsm`, loaded on first use
+for `with_signer` clients, and internal E2EE/login code reaches it through `Client::in_ltsm`), re-signed on every
+retry/replay because the key depends on the access token. Retries (5xx, network errors, retryable API
+errors; `Config::max_retries`) wait `Config::retry_base_delay`, doubled per retry up to
+`MAX_RETRY_DELAY`, each wait randomised to half to all of it. Responses must be `{"message":"OK","data":…}`;
 errors carry an outer gateway code wrapping an inner `TalkException` code (`error.rs::parse_error`). TalkException 119 →
 `/api/auth/tokenRefresh` → replay
 once; token changes are broadcast on a `watch` channel (`subscribe_tokens`) so
@@ -149,7 +162,7 @@ auto-decrypt, `note_operation` cache invalidation. Futures must stay `Send`
 `OpEvent` (read marks, unsend, reactions, membership…); layouts were read off
 the live stream and are tabled in PROTOCOL.md. Message ids compare numerically (`message_id_cmp`).
 
-**Store (`src/store.rs`, feature `store`, bundled SQLite).** Chats, decrypted
+**Store (`src/store.rs`, feature `store`, bundled SQLCipher).** Chats, decrypted
 messages (JSON of `Message`), contacts, `users` (last-seen name/status/picture/cover/members
 of any mid, friend or not — names and profile pages load from it first), `read_marks`
 (newest position per reader) and `read_log` (when each position was first read, op 55's
@@ -166,6 +179,13 @@ stores account names and last-use times. Pins live in named pin lists (`pin_prof
 exactly one `active`, and the
 pin methods act on the bound account's active list; pins are ordered per list.
 Account profiles and pin lists are separate concepts.
+`message_search` (schema 4) is an FTS5 `trigram` index over searchable text messages (decrypted, not unsent,
+plain numeric id — its rowid is `id_num`, which `VACUUM` cannot renumber), external content (the
+`message_search_source` view, so no copy of the text), kept in step by triggers on `messages` (a test runs
+FTS5's `integrity-check`) with `secure-delete` on; `wipe_messages` empties it with `delete-all` while its
+delete trigger is dropped. `search_messages` uses it for queries of ≥ 3 characters found in < 2000 messages,
+else scans the chat newest first; matches are re-checked with `str::to_lowercase`. Benchmark:
+`cargo test --release --features tui --lib search_speed -- --ignored --nocapture`.
 `apply(op)` folds an operation in and advances
 the stream position (never backwards) in one transaction: internal `*_in(&Connection, …)` helpers
 let it combine the per-table writes. The chat-list preview (`chats.preview`) is derived from the
@@ -179,6 +199,32 @@ sealed or carrying an `e2ee_error` for the TUI's decryption retries. Store calls
 `Store::run` (the blocking pool), as session file I/O there goes through `Session::{load,save}_async`. File-backed stores run
 with `secure_delete`; `clear` and an account switch checkpoint the WAL so deleted messages leave
 no copy.
+
+**Sealed sessions and the encrypted store (`src/session.rs`, `src/keychain.rs`, `src/private_files.rs`,
+`Store::open_protected`).** `Session::save` writes
+`{"format":"rune-sealed-session","version":1,"keychainEntry","nonce","ciphertext"}`: the session JSON
+under AES-256-GCM (AAD binds the entry name) with a random 32-byte key filed in the system keychain
+(`keyring` 4, service `rune`, account `session-key-<hex>`); `Session::load` reads that or the old plain
+JSON. `SessionKeys` remembers keys once used (a later save never needs the keychain, and a sealed file is
+never rewritten plain); one save at a time so concurrent first saves share one key. No keychain
+(`KeychainError::Unavailable`: no store, no D-Bus/Secret Service, `RUNE_NO_KEYCHAIN`) → plain 0600 file and
+`Protection::Plain { why }`; a locked/refusing keychain is `Failed`, never a reason to write plain over a
+sealed file. A sealed file whose key is missing is `Error::Keychain`, never NotFound (that would log in
+again). The store is SQLCipher (`rusqlite` feature `bundled-sqlcipher-vendored-openssl`: OpenSSL is built
+from source, which needs Perl) keyed with a raw 32-byte key (`PRAGMA key = "x'…'"`) from keychain entry
+`store-key` (one per user, so moved stores open); `open_protected` encrypts a plain file in place
+(`sqlcipher_export` into `<db>.encrypting`, `quick_check`, rename; the old `-wal`/`-shm` removed first),
+opens plain with `Protection::Plain` where the keychain gives no key, and refuses an encrypted file whose
+key is missing or wrong (`Error::Keychain`); `cipher_log_level = NONE` keeps SQLCipher off the terminal.
+The TUI keeps the login in the store's `login` table (`Store::{session,save_session}`; `clear` and an
+account switch keep it): `find_login` moves a `session.json` in and deletes it with its key, except a
+sealed one into an unencrypted store; `--no-store` keeps the login in the file (`LoginHome::File`).
+Tests never touch the system keychain: they use `SessionKeys::new(MemoryKeychain/NoKeychain)` and
+`open_protected(…, &MemoryKeychain)`; the `#[ignore]`d `system_keychain` tests use the real one (CI runs
+them on all three systems, Linux under `dbus-run-session` with gnome-keyring). The TUI seals a plain
+session file at start (`seal_plain_session`, `--no-store`), makes the session/store/-wal/-shm
+owner-only (`make_secret_files_private`) and says once how the login is kept (`protection_notice`,
+`cache.session-protection`).
 
 **Timed refresh.** `Client::run_token_refresher` sleeps in ≤60 s slices
 against the wall clock until shortly before the token's refresh time, and
@@ -308,9 +354,15 @@ hints need the kitty protocol too: without it (`keymap::lone_modifiers`) the hel
 
 **Plugins (`src/bin/rune-tui/plugins/`, `overlays/plugin_ui.rs`, `plugin-sdk/`;
 contract in `docs/PLUGINS.md`).** WebAssembly modules run by their own wasmtime
-`Engine` (fuel metering, `StoreLimits`), not `ltsm`'s. `runtime::Sandbox` hosts one
-(exports `memory`/`rune_api_version`/`rune_alloc`/`rune_call`, sole import `rune.log`;
-every failure, even a wasmtime panic, is an `Err`). Settings › Plugins lists them and `plugin_ui::Manager` is one plugin's page
+`Engine` (fuel metering, epoch interruption for wall-clock deadlines, `StoreLimits`), not `ltsm`'s.
+`runtime::Sandbox` hosts one (exports `memory`/`rune_api_version`/`rune_alloc`/`rune_call`, sole import
+`rune.log`; every failure, even a wasmtime panic, is an `Err`); each call gets a `runtime::Budget` of fuel
+and time (`Limits::interactive` for user actions and `init`, the smaller `Limits::background` otherwise),
+the epoch ticker thread running only while plugin code runs. A running plugin's sandbox lives on its own
+thread (`plugins::Worker`, events in order): `Plugins` methods queue events and return at once; replies
+wake the loop as `AppEvent::PluginReplies` (`Plugins::on_reply`) and `Plugins::collect` turns them into
+`Effect`s; tests wait with `Plugins::settle` (`settle_plugins` in the app tests). Only stopping plugins
+(`shut_down`: disable, restart, reload, quit) waits, at most `shutdown_wait`, skipping queued events. Settings › Plugins lists them and `plugin_ui::Manager` is one plugin's page
 (`Esc` back to that list). `Plugins` (no screen code) does
 discovery (`<dir>/<id>/plugin.json`, id = directory name, no shared-writable files),
 approval (`setting.plugin.<id>.approved` = module SHA-256 + sorted permissions; re-checked
@@ -346,9 +398,9 @@ cargo workspace; its prebuilt `snippets.wasm` is checked in for the host tests.
 
 ## Repo notes
 
-- Own git repo (`origin` = private GitHub `ThanapatFungpharit/Rune`); commit or push only when asked.
+- Own git repo (`origin` = public GitHub `ThanapatFungpharit/Rune`); commit or push only when asked.
   `ltsm.wasm` must never enter history (it was purged with `git filter-repo`).
-- `session.json` holds tokens and private keys (written 0600, gitignored);
-  the TUI's `session.db` holds decrypted messages (0600, gitignored).
+- `session.json` holds tokens and private keys (sealed with a keychain key where there is one, written 0600, gitignored);
+  the TUI's `session.db` holds the login and decrypted messages (SQLCipher-encrypted where there is a keychain, 0600, gitignored).
 - The live service is the source of truth: the reference was wrong in places (e.g. `getE2EEPublicKey(mid, 1, 0)` is
   rejected; documented in PROTOCOL.md).

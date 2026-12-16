@@ -21,6 +21,7 @@ fn vectors() -> Vec<Vector> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "ltsm-tests"), ignore = "needs ltsm.wasm")]
 fn hmac_matches_reference_bridge() {
     let mut l = Ltsm::new().unwrap();
     let vs = vectors();
@@ -39,6 +40,7 @@ fn hmac_matches_reference_bridge() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "ltsm-tests"), ignore = "needs ltsm.wasm")]
 fn ecdh_channels_v1_roundtrip() {
     let mut l = Ltsm::new().unwrap();
     let a = l.generate_curve_key().unwrap();
@@ -71,6 +73,7 @@ fn ecdh_channels_v1_roundtrip() {
 /// bridge behaves identically). This pins that behaviour so a change in a
 /// future ltsm.wasm is noticed.
 #[test]
+#[cfg_attr(not(feature = "ltsm-tests"), ignore = "needs ltsm.wasm")]
 fn synthetic_e2ee_keys_are_not_exportable() {
     let mut l = Ltsm::new().unwrap();
     let c = l.generate_curve_key().unwrap();

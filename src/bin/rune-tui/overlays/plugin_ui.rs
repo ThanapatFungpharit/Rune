@@ -153,6 +153,7 @@ impl App {
     /// Find the installed plugins, start the enabled ones (off the UI
     /// thread) and watch the plugin directory for changes.
     pub fn start_plugins(&mut self) {
+        self.listen_to_plugins();
         // The first look comes before discovery, so nothing changed in
         // between goes unnoticed.
         let base = self.plugins.dir.clone().map(|d| {
@@ -165,6 +166,15 @@ impl App {
         if let Some((base, dir)) = base {
             self.spawn_plugin_watch(dir, base);
         }
+    }
+
+    /// Plugins run on threads of their own: their replies wake the event
+    /// loop as [`AppEvent::PluginReplies`].
+    pub fn listen_to_plugins(&self) {
+        let tx = self.tx.clone();
+        self.plugins.on_reply(move || {
+            let _ = tx.send(AppEvent::PluginReplies);
+        });
     }
 
     /// Look at the plugin directory every [`WATCH_EVERY`]; settled changes
@@ -792,6 +802,21 @@ impl App {
                     fields,
                 } => {
                     if fields.is_empty() {
+                        continue;
+                    }
+                    // Replies arrive a moment after the key that asked: a
+                    // form never replaces a screen the user opened meanwhile.
+                    let free = match &self.modal {
+                        None => true,
+                        Some(Modal::PluginView(v)) => v.view.plugin == plugin,
+                        Some(Modal::Form(f)) => {
+                            matches!(&f.kind, modal::FormKind::Plugin { plugin: p, .. } if *p == plugin)
+                        }
+                        Some(_) => false,
+                    };
+                    if !free {
+                        self.status =
+                            format!("plugin {plugin} wanted to show a form; close this screen and try again");
                         continue;
                     }
                     self.modal = Some(Modal::Form(modal::Form {
