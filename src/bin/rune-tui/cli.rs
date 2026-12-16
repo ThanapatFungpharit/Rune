@@ -10,11 +10,14 @@ use crate::cells::CellMode;
 pub const USAGE: &str = "\
 Usage: rune-tui [OPTIONS] [SESSION]
 
-A terminal chat client for LINE. SESSION is the saved login (default:
-$XDG_DATA_HOME/rune/session.json, else ~/.local/share/rune/session.json;
-Windows: %LOCALAPPDATA%\\rune\\session.json; ./session.json when only that
-one exists); when it does not exist, rune-tui logs in by QR code and writes
-it (mode 0600). It holds your tokens and Letter Sealing keys.
+A terminal chat client for LINE. SESSION names where you are logged in
+(default: $XDG_DATA_HOME/rune/session.json, else
+~/.local/share/rune/session.json; Windows: %LOCALAPPDATA%\\rune\\session.json;
+./session.json when only that one exists). Your login (tokens and Letter
+Sealing keys) is kept with your messages in the store, SESSION with .db,
+encrypted with a key in the system keychain; a SESSION file from an older
+version moves in there at the next start. With no login, rune-tui logs in by
+QR code. With --no-store the login stays in the SESSION file.
 
 Options:
   --no-read-receipts  never mark chats as read (others see no read receipt)
@@ -23,8 +26,10 @@ Options:
   --cells MODE        glyphs for text pictures: quadrant (default),
                       sextant or half
   --no-mouse          leave the mouse to the terminal (text selection)
-  --db PATH           local message store (default: SESSION with .db)
-  --no-store          keep nothing on disk (in-memory store)
+  --db PATH           local message store and login (default: SESSION
+                      with .db)
+  --no-store          keep no messages on disk (in-memory store); the
+                      login is kept in SESSION
   --log PATH          append diagnostics to PATH (mode 0600; RUST_LOG sets
                       the level, default info); never tokens or messages
   --plugins DIR       where plugins are installed (default:

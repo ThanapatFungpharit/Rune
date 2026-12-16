@@ -68,6 +68,6 @@ pub use ops::OpEvent;
 pub use session::{Protection, Session, SessionKeys};
 pub use signer::{FakeSigner, Signer};
 #[cfg(feature = "store")]
-pub use store::{PinProfile, Store};
+pub use store::{PinProfile, Store, StoreProtection};
 pub use timeline::{ObsObject, ProfileCover};
 pub use transport::{Config, Tokens};

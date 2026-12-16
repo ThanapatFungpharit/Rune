@@ -20,8 +20,11 @@
 //!   named, ordered pin lists ([`PinProfile`]); each account has its own
 //!   lists and one active list.
 //!
-//! The file holds private conversations in clear text, so it is created with
-//! owner-only permissions (0600) on Unix; protect it like `session.json`.
+//! The file holds private conversations, and it can hold the login too
+//! ([`Store::save_session`]). [`Store::open_protected`] encrypts the whole
+//! file with SQLCipher, under a key kept in the system keychain, and falls back
+//! to an unencrypted file where there is no keychain; [`Store::open`] never
+//! encrypts. Either way it is created with owner-only permissions (0600) on Unix.
 //!
 //! [`Store::apply`] folds an [`Operation`] from the event stream into the
 //! store and records its revision as the stream position, atomically; call
@@ -31,19 +34,23 @@
 //! [`Client::operations`]: crate::Client::operations
 
 use std::collections::{HashMap, HashSet};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::error::{Error, Result};
+use crate::keychain::{Keychain, KeychainError};
 use crate::models::{Contact, Message, Operation, ReactionKind, apply_reaction, content_type};
 use crate::ops::{OpEvent, message_id_cmp};
+use crate::session::{Protection, Session};
 
 const SCHEMA_VERSION: i64 = 4;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS login (id INTEGER PRIMARY KEY CHECK (id = 1), session TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS profiles (
     mid TEXT PRIMARY KEY,
     name TEXT NOT NULL DEFAULT '',
@@ -367,6 +374,183 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// The keychain entry (under [`crate::keychain::SERVICE`]) holding the key of
+/// encrypted stores. One key serves every store of the user, so a store still
+/// opens after it is moved or copied.
+pub const STORE_KEY_ENTRY: &str = "store-key";
+
+/// How [`Store::open_protected`] found and left the file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoreProtection {
+    /// [`Protection::Sealed`] when the file is encrypted.
+    pub protection: Protection,
+    /// The file was unencrypted and has just been encrypted.
+    pub encrypted_now: bool,
+}
+
+/// The first bytes of an unencrypted SQLite database; an encrypted one starts
+/// with a random salt.
+const PLAIN_HEADER: &[u8; 16] = b"SQLite format 3\0";
+
+enum FileState {
+    /// No file, or an empty one (SQLite takes it for a new database).
+    Missing,
+    Plain,
+    Encrypted,
+}
+
+fn file_state(path: &Path) -> std::io::Result<FileState> {
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(FileState::Missing),
+        Err(e) => return Err(e),
+    };
+    let mut header = [0u8; 16];
+    let mut filled = 0;
+    while filled < header.len() {
+        match file.read(&mut header[filled..])? {
+            0 => break,
+            n => filled += n,
+        }
+    }
+    Ok(match filled {
+        0 => FileState::Missing,
+        16 if &header == PLAIN_HEADER => FileState::Plain,
+        _ => FileState::Encrypted,
+    })
+}
+
+/// The store key from `keychain`; with `create`, a new random one is filed
+/// there when it has none.
+fn store_key(keychain: &dyn Keychain, create: bool) -> std::result::Result<Option<[u8; 32]>, KeychainError> {
+    if let Some(stored) = keychain.get(STORE_KEY_ENTRY)? {
+        let key: [u8; 32] = stored.try_into().map_err(|_| {
+            KeychainError::Failed(format!(
+                "the keychain entry {STORE_KEY_ENTRY} is not a 256-bit key"
+            ))
+        })?;
+        return Ok(Some(key));
+    }
+    if !create {
+        return Ok(None);
+    }
+    let mut key = [0u8; 32];
+    getrandom::fill(&mut key).map_err(|e| KeychainError::Failed(format!("no random numbers: {e}")))?;
+    keychain.set(STORE_KEY_ENTRY, &key)?;
+    Ok(Some(key))
+}
+
+/// SQLCipher's form of a raw 256-bit key (used as is, without key derivation).
+fn raw_key(key: &[u8; 32]) -> String {
+    let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+    format!("x'{hex}'")
+}
+
+/// Give the connection its key, and check it: SQLCipher reads nothing until
+/// the first query, which fails if the key is wrong.
+fn apply_key(conn: &Connection, key: &[u8; 32]) -> rusqlite::Result<()> {
+    quiet(conn)?;
+    conn.pragma_update(None, "key", raw_key(key))?;
+    conn.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))
+}
+
+fn wrong_key(path: &Path, e: rusqlite::Error) -> Error {
+    match e.sqlite_error_code() {
+        Some(rusqlite::ErrorCode::NotADatabase) => Error::Keychain(format!(
+            "the store key does not open {}: it is damaged or was encrypted with another key",
+            path.display()
+        )),
+        _ => db_err(e),
+    }
+}
+
+/// SQLCipher writes its errors (a wrong key, say) to stderr, which is the
+/// terminal the TUI draws on; they come back as errors anyway.
+fn quiet(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch("PRAGMA cipher_log_level = NONE;")
+}
+
+/// `path` with `suffix` added to its file name.
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// Replace the unencrypted database at `path` with an encrypted copy:
+/// written beside it, checked, then renamed over it. Nothing is lost if
+/// this stops half-way; the leftover copy is replaced on the next try.
+fn encrypt_in_place(path: &Path, key: &[u8; 32]) -> Result<()> {
+    let copy = with_suffix(path, ".encrypting");
+    for leftover in [
+        copy.clone(),
+        with_suffix(&copy, "-wal"),
+        with_suffix(&copy, "-shm"),
+    ] {
+        match std::fs::remove_file(&leftover) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+    }
+    let copy_name = copy
+        .to_str()
+        .ok_or_else(|| Error::Protocol(format!("store: {} is not a UTF-8 path", copy.display())))?;
+    {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        opts.open(&copy)?;
+    }
+    let exported = (|| -> rusqlite::Result<()> {
+        let plain = Connection::open(path)?;
+        quiet(&plain)?;
+        // Everything in the write-ahead log goes into the copy too.
+        plain.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        plain.execute(
+            "ATTACH DATABASE ?1 AS encrypted KEY ?2",
+            params![copy_name, raw_key(key)],
+        )?;
+        plain.query_row("SELECT sqlcipher_export('encrypted')", [], |_| Ok(()))?;
+        plain.execute_batch("DETACH DATABASE encrypted;")?;
+        plain.close().map_err(|(_, e)| e)?;
+        let check = Connection::open(&copy)?;
+        apply_key(&check, key)?;
+        check
+            .query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))
+            .and_then(|answer| {
+                if answer == "ok" {
+                    Ok(())
+                } else {
+                    Err(rusqlite::Error::SqliteFailure(
+                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+                        Some(format!("the encrypted copy failed its check: {answer}")),
+                    ))
+                }
+            })
+    })();
+    if let Err(e) = exported {
+        let _ = std::fs::remove_file(&copy);
+        return Err(Error::Protocol(format!(
+            "store: encrypting {} failed: {e}",
+            path.display()
+        )));
+    }
+    // The unencrypted log and index belong to the old file; with them beside
+    // the encrypted one SQLite would try to replay them.
+    for companion in [with_suffix(path, "-wal"), with_suffix(path, "-shm")] {
+        match std::fs::remove_file(&companion) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+    }
+    std::fs::rename(&copy, path)?;
+    Ok(())
+}
+
 impl Store {
     /// Run `f` with this store on tokio's blocking pool: SQLite calls block
     /// (on the disk, and on the connection's lock while another thread uses
@@ -381,9 +565,97 @@ impl Store {
         crate::blocking::run(move || f(&store)).await
     }
 
-    /// Open (or create) the database at `path`, created with mode 0600.
+    /// Open (or create) the database at `path`, created with mode 0600,
+    /// unencrypted. An encrypted file needs [`Store::open_protected`] or
+    /// [`Store::open_encrypted`].
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with_key(path.as_ref(), None)
+    }
+
+    /// Open (or create) the database at `path`, encrypted with `key`; an
+    /// unencrypted database there is encrypted first. A file encrypted with
+    /// another key is refused with [`Error::Keychain`].
+    pub fn open_encrypted(path: impl AsRef<Path>, key: &[u8; 32]) -> Result<Self> {
         let path = path.as_ref();
+        if matches!(file_state(path)?, FileState::Plain) {
+            encrypt_in_place(path, key)?;
+        }
+        Self::open_with_key(path, Some(key))
+    }
+
+    /// Open (or create) the database at `path`, encrypted with the store key
+    /// kept in `keychain` (entry [`STORE_KEY_ENTRY`], made on first use).
+    ///
+    /// An unencrypted database is encrypted on the way. Where the keychain
+    /// cannot give a key, a new or unencrypted database is opened as it is,
+    /// and the answer says why ([`Protection::Plain`]); it is encrypted on
+    /// the first open that gets a key. An encrypted database whose key cannot
+    /// be had is an [`Error::Keychain`], never opened empty.
+    pub fn open_protected(
+        path: impl AsRef<Path>,
+        keychain: &dyn Keychain,
+    ) -> Result<(Self, StoreProtection)> {
+        let path = path.as_ref();
+        match file_state(path)? {
+            FileState::Encrypted => {
+                let key = match store_key(keychain, false) {
+                    Ok(Some(key)) => key,
+                    Ok(None) => {
+                        return Err(Error::Keychain(format!(
+                            "{} is encrypted, but its key is not in {}",
+                            path.display(),
+                            keychain.describe()
+                        )));
+                    }
+                    Err(e) => {
+                        return Err(Error::Keychain(format!(
+                            "cannot get the key of {} from {}: {e}",
+                            path.display(),
+                            keychain.describe()
+                        )));
+                    }
+                };
+                let store = Self::open_with_key(path, Some(&key))?;
+                Ok((
+                    store,
+                    StoreProtection {
+                        protection: Protection::Sealed,
+                        encrypted_now: false,
+                    },
+                ))
+            }
+            state => match store_key(keychain, true) {
+                Ok(Some(key)) => {
+                    let was_plain = matches!(state, FileState::Plain);
+                    if was_plain {
+                        encrypt_in_place(path, &key)?;
+                    }
+                    let store = Self::open_with_key(path, Some(&key))?;
+                    Ok((
+                        store,
+                        StoreProtection {
+                            protection: Protection::Sealed,
+                            encrypted_now: was_plain,
+                        },
+                    ))
+                }
+                Ok(None) => unreachable!("store_key makes a key when asked to"),
+                Err(why) => {
+                    let store = Self::open_with_key(path, None)?;
+                    let protection = Protection::Plain { why: Some(why) };
+                    Ok((
+                        store,
+                        StoreProtection {
+                            protection,
+                            encrypted_now: false,
+                        },
+                    ))
+                }
+            },
+        }
+    }
+
+    fn open_with_key(path: &Path, key: Option<&[u8; 32]>) -> Result<Self> {
         if !path.exists() {
             let mut opts = std::fs::OpenOptions::new();
             opts.write(true).create(true).truncate(false);
@@ -395,8 +667,12 @@ impl Store {
             opts.open(path)?;
         }
         let conn = Connection::open(path).map_err(db_err)?;
+        if let Some(key) = key {
+            apply_key(&conn, key).map_err(|e| wrong_key(path, e))?;
+        }
         // WAL keeps readers and the writer from blocking each other; SQLite
-        // creates the -wal/-shm files with the database's permissions.
+        // creates the -wal/-shm files with the database's permissions (and
+        // SQLCipher encrypts the log as it does the database).
         conn.pragma_update(None, "journal_mode", "WAL").map_err(db_err)?;
         conn.pragma_update(None, "synchronous", "NORMAL")
             .map_err(db_err)?;
@@ -789,6 +1065,54 @@ impl Store {
         if let Err(e) = c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())) {
             tracing::debug!("store: checkpoint after delete failed: {e}");
         }
+    }
+
+    // -- login -----------------------------------------------------------------------
+
+    /// The login kept here ([`Store::save_session`]), if any. It survives
+    /// [`clear`](Self::clear) and an account switch in
+    /// [`bind_account`](Self::bind_account).
+    pub fn session(&self) -> Result<Option<Session>> {
+        let stored: Option<String> = self.with(|c| {
+            c.query_row("SELECT session FROM login WHERE id = 1", [], |r| r.get(0))
+                .optional()
+        })?;
+        stored
+            .map(|json| {
+                // Where, never what: serde's message can quote the value (tokens, keys).
+                serde_json::from_str(&json).map_err(|e| {
+                    Error::Protocol(format!(
+                        "store: the stored login is unreadable ({:?} error at column {})",
+                        e.classify(),
+                        e.column()
+                    ))
+                })
+            })
+            .transpose()
+    }
+
+    /// Keep `session` (tokens and Letter Sealing keys) in this database, in
+    /// place of the one kept before. Only as safe as the file: open it with
+    /// [`Store::open_protected`].
+    pub fn save_session(&self, session: &Session) -> Result<()> {
+        let json = serde_json::to_string(session)?;
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO login (id, session) VALUES (1, ?1)
+                 ON CONFLICT(id) DO UPDATE SET session = excluded.session",
+                [json],
+            )
+            .map(drop)
+        })
+    }
+
+    /// Forget the login kept here; the old copy is overwritten in the file.
+    pub fn remove_session(&self) -> Result<()> {
+        self.with(|c| {
+            c.execute("DELETE FROM login", [])?;
+            Self::flush_deleted(c);
+            Ok(())
+        })
     }
 
     // -- key/value -------------------------------------------------------------------
@@ -3286,6 +3610,244 @@ mod tests {
         drop(s);
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    mod encryption {
+        use super::*;
+        use crate::auth::E2eeKey;
+        use crate::keychain::{MemoryKeychain, NoKeychain};
+
+        const MESSAGE_TEXT: &str = "PRIVATE-MESSAGE-TEXT";
+
+        /// A database path, removed with its companions when dropped.
+        struct ScratchDb(PathBuf);
+
+        impl ScratchDb {
+            fn new(tag: &str) -> Self {
+                ScratchDb(temp_db(tag))
+            }
+        }
+
+        impl Drop for ScratchDb {
+            fn drop(&mut self) {
+                for suffix in ["", "-wal", "-shm", ".encrypting"] {
+                    let _ = std::fs::remove_file(with_suffix(&self.0, suffix));
+                }
+            }
+        }
+
+        fn secret_session() -> Session {
+            let mut session = Session::default();
+            session.tokens.mid = Some("u0123".into());
+            session.tokens.access_token = Some("ACCESS-TOKEN-NOT-ON-DISK".into());
+            session.e2ee_keys = vec![E2eeKey {
+                key_id: 7,
+                exported: "PRIVATE-KEY-NOT-ON-DISK".into(),
+            }];
+            session
+        }
+
+        fn fill(store: &Store) {
+            store
+                .put_message(
+                    "Cg",
+                    &msg("100", "Ua", "Cg", 1, &format!("{MESSAGE_TEXT} lunch")),
+                    None,
+                )
+                .unwrap();
+            store.save_session(&secret_session()).unwrap();
+        }
+
+        /// The database and its log, as bytes, for looking for plain text.
+        fn on_disk(path: &Path) -> Vec<u8> {
+            let mut bytes = std::fs::read(path).unwrap();
+            bytes.extend(std::fs::read(with_suffix(path, "-wal")).unwrap_or_default());
+            bytes
+        }
+
+        fn readable(bytes: &[u8], text: &str) -> bool {
+            bytes.windows(text.len()).any(|w| w == text.as_bytes())
+        }
+
+        fn assert_nothing_readable(path: &Path) {
+            let bytes = on_disk(path);
+            assert!(!bytes.starts_with(PLAIN_HEADER), "the file is not encrypted");
+            for secret in [MESSAGE_TEXT, "ACCESS-TOKEN", "PRIVATE-KEY"] {
+                assert!(!readable(&bytes, secret), "{secret} is readable in the file");
+            }
+        }
+
+        fn assert_filled(store: &Store) {
+            assert_eq!(store.session().unwrap(), Some(secret_session()));
+            let found = store.search_messages("Cg", "lunch", 10).unwrap();
+            assert_eq!(found.len(), 1, "the search index came along");
+        }
+
+        #[test]
+        fn a_protected_store_is_encrypted_and_opens_again() {
+            let db = ScratchDb::new("protected");
+            let keychain = MemoryKeychain::new();
+            let (store, how) = Store::open_protected(&db.0, &keychain).unwrap();
+            assert_eq!(
+                how,
+                StoreProtection {
+                    protection: Protection::Sealed,
+                    encrypted_now: false
+                }
+            );
+            fill(&store);
+            assert_nothing_readable(&db.0);
+            drop(store);
+            assert_nothing_readable(&db.0);
+            assert_eq!(keychain.len(), 1);
+
+            let (store, how) = Store::open_protected(&db.0, &keychain).unwrap();
+            assert!(how.protection.is_sealed() && !how.encrypted_now);
+            assert_filled(&store);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&db.0).unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o600);
+            }
+        }
+
+        #[test]
+        fn an_encrypted_store_does_not_open_without_its_key() {
+            let db = ScratchDb::new("no-key");
+            let (store, _) = Store::open_protected(&db.0, &MemoryKeychain::new()).unwrap();
+            fill(&store);
+            drop(store);
+
+            let missing = Store::open_protected(&db.0, &MemoryKeychain::new()).unwrap_err();
+            assert!(
+                matches!(&missing, Error::Keychain(why) if why.contains("its key is not in")),
+                "{missing}"
+            );
+            let unreachable = Store::open_protected(&db.0, &NoKeychain).unwrap_err();
+            assert!(matches!(unreachable, Error::Keychain(_)), "{unreachable}");
+            let other_key = MemoryKeychain::new();
+            other_key.set(STORE_KEY_ENTRY, &[9u8; 32]).unwrap();
+            let wrong = Store::open_protected(&db.0, &other_key).unwrap_err();
+            assert!(
+                matches!(&wrong, Error::Keychain(why) if why.contains("does not open")),
+                "{wrong}"
+            );
+            assert!(Store::open(&db.0).is_err(), "opened without a key");
+            // None of that touched the file.
+            assert_nothing_readable(&db.0);
+        }
+
+        #[test]
+        fn an_unencrypted_store_is_encrypted_with_everything_in_it() {
+            let db = ScratchDb::new("migrate");
+            let store = Store::open(&db.0).unwrap();
+            fill(&store);
+            assert!(std::fs::read(&db.0).unwrap().starts_with(PLAIN_HEADER));
+            drop(store);
+
+            let keychain = MemoryKeychain::new();
+            let (store, how) = Store::open_protected(&db.0, &keychain).unwrap();
+            assert_eq!(
+                how,
+                StoreProtection {
+                    protection: Protection::Sealed,
+                    encrypted_now: true
+                }
+            );
+            assert_filled(&store);
+            store
+                .put_message("Cg", &msg("101", "Ua", "Cg", 2, "after lunch"), None)
+                .unwrap();
+            assert_eq!(store.search_messages("Cg", "lunch", 10).unwrap().len(), 2);
+            drop(store);
+            assert_nothing_readable(&db.0);
+            assert!(!with_suffix(&db.0, ".encrypting").exists());
+
+            let (store, how) = Store::open_protected(&db.0, &keychain).unwrap();
+            assert!(!how.encrypted_now);
+            assert_eq!(store.search_messages("Cg", "lunch", 10).unwrap().len(), 2);
+        }
+
+        #[test]
+        fn a_store_left_half_encrypted_is_encrypted_again() {
+            let db = ScratchDb::new("half");
+            fill(&Store::open(&db.0).unwrap());
+            std::fs::write(with_suffix(&db.0, ".encrypting"), b"left over").unwrap();
+            let (store, how) = Store::open_protected(&db.0, &MemoryKeychain::new()).unwrap();
+            assert!(how.encrypted_now);
+            assert_filled(&store);
+        }
+
+        #[test]
+        fn without_a_keychain_the_store_stays_unencrypted_until_one_is_there() {
+            let db = ScratchDb::new("plain");
+            let (store, how) = Store::open_protected(&db.0, &NoKeychain).unwrap();
+            assert!(
+                matches!(
+                    &how.protection,
+                    Protection::Plain {
+                        why: Some(KeychainError::Unavailable(_))
+                    }
+                ),
+                "{how:?}"
+            );
+            fill(&store);
+            drop(store);
+            assert!(std::fs::read(&db.0).unwrap().starts_with(PLAIN_HEADER));
+
+            let (store, how) = Store::open_protected(&db.0, &MemoryKeychain::new()).unwrap();
+            assert!(how.protection.is_sealed() && how.encrypted_now);
+            assert_filled(&store);
+        }
+
+        #[test]
+        fn the_login_survives_clearing_and_an_account_switch() {
+            let store = Store::open_in_memory().unwrap();
+            assert_eq!(store.session().unwrap(), None);
+            store.bind_account("u0123").unwrap();
+            fill(&store);
+            store.clear().unwrap();
+            assert!(store.bind_account("u9999").unwrap());
+            assert_eq!(store.session().unwrap(), Some(secret_session()));
+
+            let mut renewed = secret_session();
+            renewed.tokens.access_token = Some("RENEWED".into());
+            store.save_session(&renewed).unwrap();
+            assert_eq!(store.session().unwrap(), Some(renewed));
+            store.remove_session().unwrap();
+            assert_eq!(store.session().unwrap(), None);
+        }
+
+        #[test]
+        fn an_unreadable_login_is_reported_without_quoting_it() {
+            let store = Store::open_in_memory().unwrap();
+            store
+                .with(|c| {
+                    c.execute(
+                        "INSERT INTO login (id, session) VALUES (1, ?1)",
+                        [r#"{"tokens": 5, "note": "ACCESS-TOKEN-QUOTED"}"#],
+                    )
+                })
+                .unwrap();
+            let e = store.session().unwrap_err().to_string();
+            assert!(!e.contains("ACCESS-TOKEN"), "{e}");
+            assert!(e.contains("unreadable"), "{e}");
+        }
+
+        #[test]
+        #[ignore = "uses the system keychain"]
+        fn system_keychain_encrypts_a_store() {
+            let db = ScratchDb::new("system");
+            let keychain = crate::keychain::SystemKeychain;
+            let (store, how) = Store::open_protected(&db.0, &keychain).unwrap();
+            assert!(how.protection.is_sealed(), "{how:?}");
+            fill(&store);
+            drop(store);
+            assert_nothing_readable(&db.0);
+            let (store, _) = Store::open_protected(&db.0, &keychain).unwrap();
+            assert_filled(&store);
         }
     }
 }

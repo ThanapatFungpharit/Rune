@@ -40,6 +40,7 @@ browser. Its output matches the reference implementation byte for byte (see
 | Token refresh (code 119 / 401, retry policy, 10201 kickout)                                                                                                                                                                                 | ✅ refresh endpoint live-tested; 119/10201 paths mock-tested                                                                                                                                                                          |
 | Timed token refresh (`spawn_token_refresher`: renews before `durationUntilRefreshInSec` runs out, wall-clock aware)                                                                                                                         | ✅ unit + mock-tested; the TUI runs it                                                                                                                                                                                                |
 | Session save/restore (tokens + E2EE key blobs), sealed with AES-256-GCM under a key in the system keychain (macOS Keychain, Windows Credential Manager, Secret Service); plain owner-only file where there is none; older plain files sealed at the next start | ✅ save/restore live; sealing unit-tested, and the real keychain round trip runs in CI on Linux (gnome-keyring), macOS and Windows; not yet run against a live login |
+| TUI store encrypted with SQLCipher (key in the system keychain), holding the login too; older stores and `session.json` moved in at start | ✅ unit-tested (encryption, migration with the search index, missing or wrong key, login moves); the real keychain test runs in CI on all three systems; not yet run against a live login |
 | Profile, contacts, friends, block/unblock                                                                                                                                                                                                   | ✅ profile + contact list live; the rest shapes from reference                                                                                                                                                                        |
 | Chat list paging, including inactive (hidden or old) chats (`message_boxes_page`); TUI loads more when the last chat is selected                                                                                                            | ✅ page shapes and cursor checked live (read-only); TUI paging unit-tested, not yet clicked through live                                                                                                                              |
 | Group chats: list, create, invite, kick, leave, rename, mute (`create_group`, `rename_chat`, `set_chat_muted`); TUI menus                                                                                                                   | ✅ listing + mute state live; create/invite/leave/rename/mute calls mock-tested only                                                                                                                                                  |
@@ -132,8 +133,9 @@ Redistributable needed). Windows on ARM runs the x86_64 build under emulation.
 
 ### From source
 
-You need a Rust toolchain (1.97 or newer; `rustup update`) and a C compiler
-(SQLite is compiled in).
+You need a Rust toolchain (1.97 or newer; `rustup update`), a C compiler and
+Perl (SQLCipher and the OpenSSL it encrypts with are compiled in; macOS and
+most Linux systems have Perl, and on Windows use Strawberry Perl, not Git's).
 
 ```sh
 git clone https://github.com/ThanapatFungpharit/Rune.git && cd Rune
@@ -183,17 +185,19 @@ updating or uninstalling:
 
 | Path                                   | What                                                    |
 |----------------------------------------|---------------------------------------------------------|
-| `~/.local/share/rune/session.json`     | your login: tokens and Letter Sealing keys, encrypted (key in the system keychain; `0600`) |
-| `~/.local/share/rune/session.db`       | decrypted messages, contacts, settings (`0600`)        |
+| `~/.local/share/rune/session.db`       | your login (tokens, Letter Sealing keys), messages, contacts, settings; encrypted, key in the system keychain (`0600`) |
 | `~/.local/share/rune/plugins/`         | plugins                                                 |
 | `~/.config/rune/keys.json`             | your keyboard shortcuts                                 |
 | `~/.cache/rune/view/`                  | media you opened (pruned at start)                      |
 
 (`$XDG_DATA_HOME`, `$XDG_CONFIG_HOME` and `$XDG_CACHE_HOME` move them; the
 `rune` folder in the data directory is created owner-only at the first start.) A session path
-given on the command line overrides the default, and a `./session.json` in
-the current directory is still used while the default does not exist, so
-setups from before rune could be installed keep their login.
+given on the command line overrides the default (the store is that path
+with `.db`), and a `./session.json` in the current directory is still used
+while the default does not exist, so setups from before rune could be
+installed keep their login. A `session.json` left by an older version moves
+into `session.db` at the next start and is removed (with `--no-store` the
+login stays in `session.json`).
 
 On Windows the same files live in `%LOCALAPPDATA%\rune\` (session, store,
 `plugins\`, `ltsm.wasm`), `%LOCALAPPDATA%\rune\cache\view\` and
@@ -517,14 +521,15 @@ messages turn into "message unsent". When LINE sends a typing notification
 the chat title says so; rune cannot send one (the Chrome protocol has no
 such method).
 
-**Local store and sync.** The TUI keeps chats, messages (decrypted),
-friends, read marks, settings and the event-stream position in a SQLite
-file next to the session (`session.db`, mode 0600; `--db PATH` to move it,
-`--no-store` for none). If a write to it fails (a full disk, say), the status
-line says so. If the file is damaged, `rune-tui` refuses to start and names
-it; quit and move it (with its `-wal`/`-shm` files) away to start afresh:
-chats and history load from LINE again, but pins, settings, drafts, plugin
-approvals and messages LINE no longer serves are lost. Start-up shows the stored chat list immediately,
+**Local store and sync.** The TUI keeps your login, chats, messages
+(decrypted), friends, read marks, settings and the event-stream position in
+one SQLite file next to the session path (`session.db`, mode 0600, encrypted;
+`--db PATH` to move it, `--no-store` for none). If a write to it fails (a
+full disk, say), the status line says so. If the file is damaged, or its key
+is gone from the keychain, `rune-tui` refuses to start and names it; quit and
+move it (with its `-wal`/`-shm` files) away to start afresh: you log in again
+by QR code, chats and history load from LINE again, but pins, settings,
+drafts, plugin approvals and messages LINE no longer serves are lost. Start-up shows the stored chat list immediately,
 then refreshes it from LINE and replays every operation since the stored
 position, so messages, reads, reactions and unsends that happened while it
 was closed are caught up. Opening a chat reads the store and only asks
@@ -624,10 +629,22 @@ and `Tokens`' `Debug` output is redacted.
   no new login. On macOS a rebuilt or updated (unsigned) `rune-tui` may ask
   once to use its key. Deleting the file leaves its key in the keychain;
   `Session::delete` removes both. Never commit it (it is in `.gitignore`).
-- The TUI's `session.db` (next to the session) holds your messages decrypted (mode `0600`):
-  it is **not** encrypted. At start the TUI takes other users' access away
-  from the session, the store and its `-wal`/`-shm` files when they have any,
-  and says so.
+- The TUI keeps the login in its store, `session.db`, with your messages
+  decrypted. The whole file and its write-ahead log are encrypted with
+  SQLCipher (AES-256, built in with its own copy of OpenSSL), under a random
+  key in the same system keychain (entry `store-key`, one key for all your
+  stores, so a moved or copied store still opens). `Store::open_protected`
+  does this; where there is no keychain it opens the file unencrypted and the
+  TUI says so once. An unencrypted store, from an older version or from a
+  start without a keychain, is encrypted at the next start that gets a key: a
+  copy is written beside it, checked and renamed over it (the old unencrypted
+  blocks may stay on the disk until they are overwritten). A `session.json`
+  from an older version moves into the store and is removed with its key; a
+  sealed one never moves into an unencrypted store. If the store's key is
+  gone (a reset keychain), the store cannot be opened: move it away and log
+  in again. At start the TUI takes other users' access away from the
+  session, the store and its `-wal`/`-shm` files when they have any, and
+  says so.
   Deleted rows are overwritten (`secure_delete`), and `~/.cache/rune/view/`
   (copies of media you opened, folder `0700`) is pruned at start-up. Media
   you save goes to `~/Downloads/rune/` with your usual file permissions.
