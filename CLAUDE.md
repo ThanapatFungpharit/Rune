@@ -157,7 +157,7 @@ auto-decrypt, `note_operation` cache invalidation. Futures must stay `Send`
 `OpEvent` (read marks, unsend, reactions, membership…); layouts were read off
 the live stream and are tabled in PROTOCOL.md. Message ids compare numerically (`message_id_cmp`).
 
-**Store (`src/store.rs`, feature `store`, bundled SQLite).** Chats, decrypted
+**Store (`src/store.rs`, feature `store`, bundled SQLCipher).** Chats, decrypted
 messages (JSON of `Message`), contacts, `users` (last-seen name/status/picture/cover/members
 of any mid, friend or not — names and profile pages load from it first), `read_marks`
 (newest position per reader) and `read_log` (when each position was first read, op 55's
@@ -188,8 +188,9 @@ let it combine the per-table writes. Writes are idempotent by message id. Store 
 with `secure_delete`; `clear` and an account switch checkpoint the WAL so deleted messages leave
 no copy.
 
-**Sealed sessions (`src/session.rs`, `src/keychain.rs`, `src/private_files.rs`).** `Session::save`
-writes `{"format":"rune-sealed-session","version":1,"keychainEntry","nonce","ciphertext"}`: the session JSON
+**Sealed sessions and the encrypted store (`src/session.rs`, `src/keychain.rs`, `src/private_files.rs`,
+`Store::open_protected`).** `Session::save` writes
+`{"format":"rune-sealed-session","version":1,"keychainEntry","nonce","ciphertext"}`: the session JSON
 under AES-256-GCM (AAD binds the entry name) with a random 32-byte key filed in the system keychain
 (`keyring` 4, service `rune`, account `session-key-<hex>`); `Session::load` reads that or the old plain
 JSON. `SessionKeys` remembers keys once used (a later save never needs the keychain, and a sealed file is
@@ -197,11 +198,21 @@ never rewritten plain); one save at a time so concurrent first saves share one k
 (`KeychainError::Unavailable`: no store, no D-Bus/Secret Service, `RUNE_NO_KEYCHAIN`) → plain 0600 file and
 `Protection::Plain { why }`; a locked/refusing keychain is `Failed`, never a reason to write plain over a
 sealed file. A sealed file whose key is missing is `Error::Keychain`, never NotFound (that would log in
-again). Tests never touch the system keychain: they use `SessionKeys::new(MemoryKeychain/NoKeychain)`;
-the `#[ignore]`d `system_keychain` tests use the real one (CI runs them on all three systems, Linux under
-`dbus-run-session` with gnome-keyring). The TUI seals a plain session at start (`seal_plain_session`), makes
-the session/store/-wal/-shm owner-only (`make_secret_files_private`) and says once how the session is kept
-(`cache.session-protection`). `session.db` is not encrypted.
+again). The store is SQLCipher (`rusqlite` feature `bundled-sqlcipher-vendored-openssl`: OpenSSL is built
+from source, which needs Perl) keyed with a raw 32-byte key (`PRAGMA key = "x'…'"`) from keychain entry
+`store-key` (one per user, so moved stores open); `open_protected` encrypts a plain file in place
+(`sqlcipher_export` into `<db>.encrypting`, `quick_check`, rename; the old `-wal`/`-shm` removed first),
+opens plain with `Protection::Plain` where the keychain gives no key, and refuses an encrypted file whose
+key is missing or wrong (`Error::Keychain`); `cipher_log_level = NONE` keeps SQLCipher off the terminal.
+The TUI keeps the login in the store's `login` table (`Store::{session,save_session}`; `clear` and an
+account switch keep it): `find_login` moves a `session.json` in and deletes it with its key, except a
+sealed one into an unencrypted store; `--no-store` keeps the login in the file (`LoginHome::File`).
+Tests never touch the system keychain: they use `SessionKeys::new(MemoryKeychain/NoKeychain)` and
+`open_protected(…, &MemoryKeychain)`; the `#[ignore]`d `system_keychain` tests use the real one (CI runs
+them on all three systems, Linux under `dbus-run-session` with gnome-keyring). The TUI seals a plain
+session file at start (`seal_plain_session`, `--no-store`), makes the session/store/-wal/-shm
+owner-only (`make_secret_files_private`) and says once how the login is kept (`protection_notice`,
+`cache.session-protection`).
 
 **Timed refresh.** `Client::run_token_refresher` sleeps in ≤60 s slices
 against the wall clock until shortly before the token's refresh time, and
@@ -372,6 +383,6 @@ cargo workspace; its prebuilt `snippets.wasm` is checked in for the host tests.
 - Own git repo (`origin` = public GitHub `ThanapatFungpharit/Rune`); commit or push only when asked.
   `ltsm.wasm` must never enter history (it was purged with `git filter-repo`).
 - `session.json` holds tokens and private keys (sealed with a keychain key where there is one, written 0600, gitignored);
-  the TUI's `session.db` holds decrypted messages (0600, gitignored).
+  the TUI's `session.db` holds the login and decrypted messages (SQLCipher-encrypted where there is a keychain, 0600, gitignored).
 - The live service is the source of truth: the reference was wrong in places (e.g. `getE2EEPublicKey(mid, 1, 0)` is
   rejected; documented in PROTOCOL.md).

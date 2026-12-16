@@ -70,6 +70,14 @@ jobs:
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # The store's SQLCipher builds OpenSSL from source with Perl. The `perl` that
+      # bash steps find on Windows is Git's, which OpenSSL's build refuses: use
+      # Strawberry Perl, which the runner image has.
+      - name: Use Strawberry Perl for OpenSSL
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: '"OPENSSL_SRC_PERL=C:\Strawberry\perl\bin\perl.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8'
+
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
@@ -160,8 +168,8 @@ jobs:
           echo "::warning::the tests that need LINE's ltsm.wasm (3.7.2) were not run: CI could not get it (see the step above)"
           cargo test --locked --features tui --no-fail-fast
 
-      # Sealed sessions keep their key in the system keychain: check the real
-      # one on each system (macOS Keychain, Windows Credential Manager, and on
+      # Sealed sessions and the encrypted store keep their keys in the system
+      # keychain: check the real one on each system (macOS Keychain, Windows Credential Manager, and on
       # Linux a Secret Service from gnome-keyring in a private D-Bus session).
       - name: System keychain (Linux)
         if: runner.os == 'Linux'

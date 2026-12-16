@@ -7215,8 +7215,9 @@ impl App {
 
 // -- startup ------------------------------------------------------------------------------
 
-async fn login(path: &str) -> Result<(Session, Protection), Box<dyn std::error::Error>> {
-    println!("No session at {path}; logging in by QR code.");
+/// A new login by QR code; the caller keeps it ([`LoginHome::save`]).
+async fn login() -> Result<Session, Box<dyn std::error::Error>> {
+    println!("No saved login; logging in by QR code.");
     let client = Client::new(Config::default())?;
     let res = client
         .qr_login(QrLoginOptions::default(), |ev| match ev {
@@ -7229,12 +7230,10 @@ async fn login(path: &str) -> Result<(Session, Protection), Box<dyn std::error::
             QrLoginEvent::Pin(pin) => println!("Enter PIN {pin} on your phone."),
         })
         .await?;
-    let s = Session {
+    Ok(Session {
         tokens: client.tokens(),
         e2ee_keys: res.e2ee_keys,
-    };
-    let protection = s.save_async(path).await?;
-    Ok((s, protection))
+    })
 }
 
 /// The full-screen page shown when `ltsm.wasm` is missing: what is wrong and how
@@ -7289,21 +7288,6 @@ fn show_missing_wasm(problem: &rune::ltsm::WasmProblem) {
     eprintln!("{help}");
 }
 
-/// The saved session at `path` and how it is kept, or `None` when there is
-/// none yet (log in). An unreadable or damaged file, or a sealed one whose key
-/// the keychain does not give, is an error, never replaced by a new login: it
-/// holds the device certificate and the Letter Sealing keys.
-async fn read_session(path: &str) -> Result<Option<(Session, Protection)>, String> {
-    match Session::load_with_protection_async(path).await {
-        Ok(s) => Ok(Some(s)),
-        Err(rune::Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!(
-            "cannot read the session {path}: {e}\n\
-             Fix it, or move it away to log in again by QR code."
-        )),
-    }
-}
-
 /// Seal a session that was read as plain JSON (as rune wrote it before it
 /// used the keychain), so its secrets leave the file. Where there is no
 /// keychain it stays plain; a failed save leaves it as it was. Returns how
@@ -7330,28 +7314,163 @@ async fn seal_plain_session(session: &Session, path: &str, protection: Protectio
     }
 }
 
-/// Store key: how the session was kept at the last start ("sealed"/"plain").
+/// Where this run keeps the login (tokens, Letter Sealing keys).
+#[derive(Clone)]
+enum LoginHome {
+    /// Inside the message store, which is encrypted where there is a keychain.
+    Store(Store),
+    /// A session file: with `--no-store`, or a sealed one left beside a store
+    /// the keychain could not encrypt this run.
+    File(String),
+}
+
+impl LoginHome {
+    async fn save(&self, session: Session) -> rune::Result<()> {
+        match self {
+            LoginHome::Store(store) => store.run(move |store| store.save_session(&session)).await,
+            LoginHome::File(path) => session.save_async(path).await.map(drop),
+        }
+    }
+
+    fn describe(&self) -> String {
+        match self {
+            LoginHome::Store(store) => store
+                .path()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "the message store".into()),
+            LoginHome::File(path) => path.clone(),
+        }
+    }
+}
+
+/// The login found at start-up, and where it is kept.
+struct FoundLogin {
+    session: Session,
+    home: LoginHome,
+    /// It was in a session file and has just moved into the store.
+    moved_into_store: bool,
+    /// How the session file was found ([`LoginHome::File`] only).
+    file_protection: Protection,
+}
+
+/// The saved login: the one kept in `store`, else the session file at
+/// `json_path` (as rune kept it before), which moves into the store unless
+/// that would put a sealed login into an unencrypted store. `None`: there
+/// is none (log in). `store_sealed` is `None` without a store on disk.
+fn find_login(
+    store: &Store,
+    store_sealed: Option<bool>,
+    json_path: &str,
+    keys: &rune::SessionKeys,
+) -> Result<Option<FoundLogin>, String> {
+    if store_sealed.is_some() {
+        let kept = store
+            .session()
+            .map_err(|e| format!("cannot read the login kept in the message store: {e}"))?;
+        if let Some(session) = kept {
+            if std::path::Path::new(json_path).exists() {
+                tracing::warn!("{json_path} is not used: the login kept in the message store is");
+            }
+            return Ok(Some(FoundLogin {
+                session,
+                home: LoginHome::Store(store.clone()),
+                moved_into_store: false,
+                file_protection: Protection::Plain { why: None },
+            }));
+        }
+    }
+    let (session, protection) = match Session::load_with(json_path, keys) {
+        Ok(found) => found,
+        Err(rune::Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(format!(
+                "cannot read the session {json_path}: {e}\n\
+                 Fix it, or move it away to log in again by QR code."
+            ));
+        }
+    };
+    let file = |session, file_protection| {
+        Ok(Some(FoundLogin {
+            session,
+            home: LoginHome::File(json_path.to_owned()),
+            moved_into_store: false,
+            file_protection,
+        }))
+    };
+    match store_sealed {
+        None => file(session, protection),
+        // Never from a sealed file into an unencrypted store.
+        Some(false) if protection.is_sealed() => file(session, protection),
+        Some(_) => {
+            if let Err(e) = store.save_session(&session) {
+                tracing::warn!("moving the login from {json_path} into the message store failed: {e}");
+                return file(session, protection);
+            }
+            // Its key goes from the keychain too.
+            if let Err(e) = Session::delete_with(json_path, keys) {
+                tracing::warn!("{json_path} was moved into the message store but not removed: {e}");
+            }
+            tracing::info!("moved the login from {json_path} into the message store");
+            Ok(Some(FoundLogin {
+                session,
+                home: LoginHome::Store(store.clone()),
+                moved_into_store: true,
+                file_protection: protection,
+            }))
+        }
+    }
+}
+
+/// Store key: how the login was kept at the last start ("sealed"/"plain").
 const SESSION_PROTECTION_KEY: &str = "cache.session-protection";
 
-/// A status-line note on how the session is kept: once when start-up sealed
-/// it, and when it is a plain file (no keychain) where it was not before.
-fn session_protection_notice(
+/// What a protection notice is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kept {
+    /// The message store, with the login in it.
+    Store,
+    /// A session file.
+    LoginFile,
+}
+
+/// A status-line note on how the login (and the messages) are kept: once when
+/// start-up encrypted them, and when they are unencrypted (no keychain) where
+/// they were not before.
+fn protection_notice(
     protection: &Protection,
-    sealed_now: bool,
+    encrypted_now: bool,
+    kept: Kept,
     path: &str,
     store: &Store,
 ) -> Option<String> {
     let state = if protection.is_sealed() { "sealed" } else { "plain" };
     let before = store.get(SESSION_PROTECTION_KEY).ok().flatten();
     let _ = store.set(SESSION_PROTECTION_KEY, state);
-    if sealed_now {
+    let (what, stay) = match kept {
+        Kept::Store => ("your messages and login", "stay"),
+        Kept::LoginFile => ("your login", "stays"),
+    };
+    if encrypted_now {
+        let mut what = what.to_owned();
+        what[..1].make_ascii_uppercase();
         return Some(format!(
-            "Your login is now encrypted, with its key in {}",
+            "{what} {} now encrypted, with the key in {}",
+            if kept == Kept::Store { "are" } else { "is" },
             SystemKeychain.describe()
         ));
     }
-    (!protection.is_sealed() && before.as_deref() != Some("plain"))
-        .then(|| format!("No system keychain: your login stays in {path}, readable only by you"))
+    if protection.is_sealed() || before.as_deref() == Some("plain") {
+        return None;
+    }
+    let cause = match protection {
+        Protection::Plain {
+            why: Some(rune::keychain::KeychainError::Failed(_)),
+        } => "The system keychain gave no key",
+        _ => "No system keychain",
+    };
+    Some(format!(
+        "{cause}: {what} {stay} in {path} unencrypted, readable only by you"
+    ))
 }
 
 /// SQLite's `-wal`/`-shm` file beside a database.
@@ -7641,30 +7760,105 @@ async fn start() -> Result<(), Box<dyn std::error::Error>> {
     }
     let session_path = cli::session_path(opts.session.as_deref(), cli::data_home());
     let path = session_path.to_string_lossy().into_owned();
-    let (session, protection) = match read_session(&path).await? {
-        Some(s) => s,
-        None => {
-            // A login is written to the data directory unless a path was given.
-            if let Some(e) = data_dir_error.filter(|_| data_dir.as_deref() == session_path.parent()) {
-                return Err(e.into());
+    // What start-up did to protect the files holding secrets, for the status line.
+    let mut secret_notes = Vec::new();
+    // The local store, next to the session unless told otherwise: the
+    // messages and the login, encrypted with a key in the system keychain.
+    let (store, store_protection) = if opts.no_store {
+        (Store::open_in_memory()?, None)
+    } else {
+        let db = opts
+            .db
+            .clone()
+            .unwrap_or_else(|| session_path.with_extension("db"));
+        if let Some(e) = data_dir_error
+            .as_ref()
+            .filter(|_| data_dir.as_deref() == db.parent())
+        {
+            return Err(e.clone().into());
+        }
+        secret_notes.extend(make_secret_files_private(&[
+            session_path.clone(),
+            db.clone(),
+            sqlite_companion(&db, "-wal"),
+            sqlite_companion(&db, "-shm"),
+        ]));
+        let opening = db.clone();
+        let opened = tokio::task::spawn_blocking(move || Store::open_protected(&opening, &SystemKeychain))
+            .await
+            .map_err(std::io::Error::other)?;
+        match opened {
+            Ok((store, protection)) => (store, Some(protection)),
+            Err(e @ rune::Error::Keychain(_)) => {
+                return Err(format!(
+                    "cannot open the message store: {e}\n\
+                     Unlock the keychain and start again; to start over instead, \
+                     remove {} (you log in again by QR code).",
+                    db.display()
+                )
+                .into());
             }
-            login(&path).await?
+            Err(e) => return Err(format!("cannot open the message store {}: {e}", db.display()).into()),
         }
     };
-    let (protection, sealed_now) = seal_plain_session(&session, &path, protection).await;
+    let store_sealed = store_protection.as_ref().map(|p| p.protection.is_sealed());
+    let (finding_store, finding_path) = (store.clone(), path.clone());
+    let found = tokio::task::spawn_blocking(move || {
+        find_login(
+            &finding_store,
+            store_sealed,
+            &finding_path,
+            rune::SessionKeys::system(),
+        )
+    })
+    .await
+    .map_err(std::io::Error::other)??;
+    let (session, home, moved_into_store, file_protection) = match found {
+        Some(found) => (
+            found.session,
+            found.home,
+            found.moved_into_store,
+            found.file_protection,
+        ),
+        None => {
+            let session = login().await?;
+            if store_sealed.is_some() {
+                let home = LoginHome::Store(store.clone());
+                home.save(session.clone()).await?;
+                (session, home, false, Protection::Plain { why: None })
+            } else {
+                let protection = session.save_async(&path).await?;
+                (session, LoginHome::File(path.clone()), false, protection)
+            }
+        }
+    };
+    // How the login is kept now, for the status line.
+    let notice = match (&home, &store_protection) {
+        (LoginHome::Store(_), Some(opened)) => (
+            opened.protection.clone(),
+            opened.encrypted_now || (moved_into_store && opened.protection.is_sealed()),
+            Kept::Store,
+            home.describe(),
+        ),
+        _ => {
+            let (protection, sealed_now) = seal_plain_session(&session, &path, file_protection).await;
+            (protection, sealed_now, Kept::LoginFile, path.clone())
+        }
+    };
     let client = session.into_client(Config::default())?;
     let (tx, rx) = mpsc::unbounded_channel();
     spawn_signal_watch(tx.clone());
     // Persist refreshed tokens; a failure is shown, since the next start
     // would otherwise begin with a token LINE has already replaced.
-    let (saver, save_path, save_tx) = (client.clone(), path.clone(), tx.clone());
+    let (saver, save_home, save_tx) = (client.clone(), home.clone(), tx.clone());
     let mut token_rx = client.subscribe_tokens();
     tokio::spawn(async move {
         while token_rx.changed().await.is_ok() {
-            if let Err(e) = Session::from_client(&saver).save_async(&save_path).await {
-                tracing::error!("saving the session to {save_path} failed: {e}");
+            if let Err(e) = save_home.save(Session::from_client(&saver)).await {
+                let place = save_home.describe();
+                tracing::error!("saving the renewed login to {place} failed: {e}");
                 let _ = save_tx.send(AppEvent::Status(format!(
-                    "could not save the renewed login to {save_path}: {e}"
+                    "could not save the renewed login to {place}: {e}"
                 )));
             }
         }
@@ -7674,24 +7868,6 @@ async fn start() -> Result<(), Box<dyn std::error::Error>> {
         None => client.profile().await?.mid,
     };
 
-    // What start-up did to protect the files holding secrets, for the status line.
-    let mut secret_notes = Vec::new();
-    // The local store: next to the session unless told otherwise.
-    let store = if opts.no_store {
-        Store::open_in_memory()?
-    } else {
-        let db = opts
-            .db
-            .clone()
-            .unwrap_or_else(|| std::path::Path::new(&path).with_extension("db"));
-        secret_notes.extend(make_secret_files_private(&[
-            std::path::PathBuf::from(&path),
-            db.clone(),
-            sqlite_companion(&db, "-wal"),
-            sqlite_companion(&db, "-shm"),
-        ]));
-        Store::open(&db).map_err(|e| format!("cannot open the message store {}: {e}", db.display()))?
-    };
     if store.bind_account(&me)? {
         eprintln!("The message store belonged to another account; it was cleared.");
     }
@@ -7790,10 +7966,12 @@ async fn start() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         format!("{} chats · syncing…", app.chats.len())
     };
-    secret_notes.extend(session_protection_notice(
+    let (protection, encrypted_now, kept, kept_at) = notice;
+    secret_notes.extend(protection_notice(
         &protection,
-        sealed_now,
-        &path,
+        encrypted_now,
+        kept,
+        &kept_at,
         &app.store,
     ));
     if !secret_notes.is_empty() {
@@ -10902,27 +11080,40 @@ mod tests {
     }
 
     #[test]
-    fn the_status_line_tells_when_the_login_is_sealed_or_left_plain() {
+    fn the_status_line_tells_when_the_login_is_encrypted_or_left_plain() {
         let store = Store::open_in_memory().unwrap();
         let plain = Protection::Plain { why: None };
-        let notice = session_protection_notice(&plain, false, "s.json", &store).unwrap();
+        let notice = protection_notice(&plain, false, Kept::LoginFile, "s.json", &store).unwrap();
         assert!(
-            notice.contains("No system keychain") && notice.contains("s.json"),
+            notice.contains("No system keychain") && notice.contains("your login stays in s.json"),
             "{notice}"
         );
         assert_eq!(
-            session_protection_notice(&plain, false, "s.json", &store),
+            protection_notice(&plain, false, Kept::LoginFile, "s.json", &store),
             None,
             "said once"
         );
-        let sealed = session_protection_notice(&Protection::Sealed, true, "s.json", &store).unwrap();
-        assert!(sealed.contains("now encrypted"), "{sealed}");
+        let sealed = protection_notice(&Protection::Sealed, true, Kept::LoginFile, "s.json", &store).unwrap();
+        assert!(sealed.starts_with("Your login is now encrypted"), "{sealed}");
         assert_eq!(
-            session_protection_notice(&Protection::Sealed, false, "s.json", &store),
+            protection_notice(&Protection::Sealed, false, Kept::Store, "s.db", &store),
             None
         );
-        // Back to a plain file (the keychain went away): said again.
-        assert!(session_protection_notice(&plain, false, "s.json", &store).is_some());
+        // Back to unencrypted (the keychain went away): said again.
+        let locked = Protection::Plain {
+            why: Some(rune::keychain::KeychainError::Failed("locked".into())),
+        };
+        let notice = protection_notice(&locked, false, Kept::Store, "s.db", &store).unwrap();
+        assert!(
+            notice.starts_with("The system keychain gave no key")
+                && notice.contains("your messages and login stay in s.db"),
+            "{notice}"
+        );
+        let store_sealed = protection_notice(&Protection::Sealed, true, Kept::Store, "s.db", &store).unwrap();
+        assert!(
+            store_sealed.starts_with("Your messages and login are now encrypted"),
+            "{store_sealed}"
+        );
     }
 
     #[cfg(unix)]
@@ -10945,22 +11136,103 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    #[tokio::test]
-    async fn only_a_missing_session_leads_to_a_new_login() {
-        let dir = std::env::temp_dir().join(format!("rune-session-read-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("session.json");
-        let p = path.to_str().unwrap();
-        assert!(read_session(p).await.unwrap().is_none(), "missing: log in");
-        std::fs::write(&path, b"{ truncated").unwrap();
-        let err = read_session(p).await.unwrap_err();
+    /// A directory for one test, removed when dropped.
+    struct LoginDir(PathBuf);
+
+    impl LoginDir {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("rune-login-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            LoginDir(dir)
+        }
+
+        fn json(&self) -> String {
+            self.0.join("session.json").to_string_lossy().into_owned()
+        }
+    }
+
+    impl Drop for LoginDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn some_login() -> Session {
+        let mut session = Session::default();
+        session.tokens.mid = Some("u0123".into());
+        session.tokens.access_token = Some("not-a-real-token".into());
+        session
+    }
+
+    #[test]
+    fn only_a_missing_session_leads_to_a_new_login() {
+        let dir = LoginDir::new("missing");
+        let (store, json) = (Store::open_in_memory().unwrap(), dir.json());
+        let keys = rune::SessionKeys::new(rune::keychain::NoKeychain);
+        assert!(
+            find_login(&store, Some(true), &json, &keys).unwrap().is_none(),
+            "missing: log in"
+        );
+        std::fs::write(&json, b"{ truncated").unwrap();
+        let err = find_login(&store, Some(true), &json, &keys).err().unwrap();
         assert!(err.contains("cannot read the session"), "{err}");
-        assert_eq!(std::fs::read(&path).unwrap(), b"{ truncated", "left as it was");
-        // Written plain: the test leaves the system keychain alone.
-        let no_keychain = rune::SessionKeys::new(rune::keychain::NoKeychain);
-        Session::default().save_with(&path, &no_keychain).unwrap();
-        assert!(read_session(p).await.unwrap().is_some());
-        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(std::fs::read(&json).unwrap(), b"{ truncated", "left as it was");
+    }
+
+    #[test]
+    fn a_session_file_moves_into_the_store_and_its_key_goes() {
+        let dir = LoginDir::new("move");
+        let (store, json) = (Store::open_in_memory().unwrap(), dir.json());
+        let keychain = std::sync::Arc::new(rune::keychain::MemoryKeychain::new());
+        let keys = rune::SessionKeys::new(keychain.clone());
+        assert_eq!(some_login().save_with(&json, &keys).unwrap(), Protection::Sealed);
+        assert_eq!(keychain.len(), 1);
+
+        let found = find_login(&store, Some(true), &json, &keys).unwrap().unwrap();
+        assert!(found.moved_into_store);
+        assert!(matches!(found.home, LoginHome::Store(_)));
+        assert_eq!(found.session, some_login());
+        assert_eq!(store.session().unwrap(), Some(some_login()));
+        assert!(!std::path::Path::new(&json).exists(), "the file is gone");
+        assert_eq!(keychain.len(), 0, "and its key with it");
+
+        // From then on the store has it.
+        let found = find_login(&store, Some(true), &json, &keys).unwrap().unwrap();
+        assert!(!found.moved_into_store && matches!(found.home, LoginHome::Store(_)));
+    }
+
+    #[test]
+    fn a_sealed_session_file_never_moves_into_an_unencrypted_store() {
+        let dir = LoginDir::new("sealed-stays");
+        let (store, json) = (Store::open_in_memory().unwrap(), dir.json());
+        let keys = rune::SessionKeys::new(rune::keychain::MemoryKeychain::new());
+        some_login().save_with(&json, &keys).unwrap();
+        let found = find_login(&store, Some(false), &json, &keys).unwrap().unwrap();
+        assert!(matches!(&found.home, LoginHome::File(path) if *path == json));
+        assert!(!found.moved_into_store);
+        assert_eq!(store.session().unwrap(), None);
+        assert!(std::path::Path::new(&json).exists());
+
+        // A plain file goes into an unencrypted store: nothing is lost by it.
+        let plain = rune::SessionKeys::new(rune::keychain::NoKeychain);
+        std::fs::remove_file(&json).unwrap();
+        some_login().save_with(&json, &plain).unwrap();
+        let found = find_login(&store, Some(false), &json, &plain).unwrap().unwrap();
+        assert!(found.moved_into_store);
+        assert!(!std::path::Path::new(&json).exists());
+    }
+
+    #[test]
+    fn without_a_store_on_disk_the_session_file_stays() {
+        let dir = LoginDir::new("no-store");
+        let (store, json) = (Store::open_in_memory().unwrap(), dir.json());
+        let keys = rune::SessionKeys::new(rune::keychain::NoKeychain);
+        some_login().save_with(&json, &keys).unwrap();
+        let found = find_login(&store, None, &json, &keys).unwrap().unwrap();
+        assert!(matches!(found.home, LoginHome::File(_)));
+        assert_eq!(found.file_protection, Protection::Plain { why: None });
+        assert_eq!(store.session().unwrap(), None);
     }
 
     #[test]

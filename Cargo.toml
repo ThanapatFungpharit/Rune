@@ -28,7 +28,7 @@ reqwest = { version = "0.13.5", default-features = false, features = ["rustls", 
 rqrr = { version = "0.11.0", optional = true }
 # The plugin API (wire types, manifest), shared with plugin authors.
 rune-plugin = { path = "plugin-sdk", optional = true }
-rusqlite = { version = "0.42.0", features = ["bundled"], optional = true }
+rusqlite = { version = "0.42.0", features = ["bundled-sqlcipher-vendored-openssl"], optional = true }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.11.1"
@@ -54,7 +54,8 @@ wiremock = "0.6.5"
 wat = "1.263.0"
 
 [features]
-# Local SQLite message store (`rune::store`); SQLite is compiled in (needs a C compiler).
+# Local SQLite message store (`rune::store`), encrypted with SQLCipher; SQLCipher and
+# OpenSSL are compiled in (needs a C compiler and Perl).
 store = ["dep:rusqlite"]
 # The terminal chat app (`cargo run --release --features tui --bin rune-tui`).
 tui = ["store", "dep:rqrr", "dep:ratatui", "dep:crossterm", "dep:chrono", "dep:unicode-width", "dep:qrcode", "dep:ratatui-image", "dep:tracing-subscriber", "dep:rune-plugin", "tokio/signal"]

@@ -46,6 +46,14 @@ jobs:
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # The store's SQLCipher builds OpenSSL from source with Perl. The `perl` that
+      # bash steps find on Windows is Git's, which OpenSSL's build refuses: use
+      # Strawberry Perl, which the runner image has.
+      - name: Use Strawberry Perl for OpenSSL
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: '"OPENSSL_SRC_PERL=C:\Strawberry\perl\bin\perl.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8'
+
       # Pinned to a commit of the action's `stable` branch, so the toolchain is named here.
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
