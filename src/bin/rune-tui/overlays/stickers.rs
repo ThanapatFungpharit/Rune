@@ -797,3 +797,67 @@ mod tests {
         assert_eq!(at(&s), (1, 0));
     }
 }
+
+#[cfg(test)]
+mod app_tests {
+    use super::*;
+    use crate::test_support::*;
+
+    #[tokio::test]
+    async fn react_with_a_line_emoji() {
+        let mut a = app();
+        let basic = rune::models::BASIC_EMOJI_PACKAGE;
+        a.on_emoji_packages(Ok(vec![rune::EmojiPackage {
+            id: basic.into(),
+            name: "LINE Basic Emoji".into(),
+            version: 3,
+            resource_type: 1,
+            emojis: vec![
+                ("001".into(), "heart eyes Moon".into()),
+                ("143".into(), "thumbs up".into()),
+            ],
+        }]));
+        key(&mut a, KeyCode::Down);
+        key(&mut a, KeyCode::Enter); // open "Ua"
+        key(&mut a, KeyCode::Up); // select our message m2
+        key(&mut a, KeyCode::Char('e'));
+        key(&mut a, KeyCode::Char('7')); // ✨ More LINE emoji…
+        let Some(Modal::Stickers(s)) = &a.modal else {
+            panic!("emoji picker")
+        };
+        assert_eq!(s.ctx(), keymap::Ctx::Emoji);
+        assert_eq!(s.tab, 1, "nothing recent yet: starts on the package");
+        key(&mut a, KeyCode::Enter); // the first emoji
+        assert!(a.modal.is_none());
+        let kind = ReactionKind::Paid {
+            product_id: basic.into(),
+            emoji_id: "001".into(),
+        };
+        assert_eq!(a.open_messages()[2].reactions[0].kind, kind);
+        assert!(a.status.contains("heart eyes Moon"), "{}", a.status);
+        let id = a.open_messages()[2].id.clone();
+        assert!(a.reaction_lines(&id).1[0].contains("(heart eyes Moon)"));
+        let line = a.reaction_line(&a.open_messages()[2].reactions, true).to_string();
+        assert!(line.contains('✨'), "{line}");
+
+        // The menu now offers it from "Recent", ticked; a Unicode stand-in is drawn where there is one.
+        key(&mut a, KeyCode::Char('e'));
+        let Some(Modal::Menu(m)) = &a.modal else {
+            panic!("reaction menu")
+        };
+        assert_eq!(m.items.len(), 9, "six, the recent emoji, the picker, remove");
+        assert_eq!(m.items[6].0, "✨ heart eyes Moon  ✓");
+        assert_eq!(m.items[7].0, "✨ More LINE emoji…");
+        key(&mut a, KeyCode::Char('8'));
+        assert!(
+            matches!(&a.modal, Some(Modal::Stickers(s)) if s.tab == 0),
+            "opens on Recent"
+        );
+        key(&mut a, KeyCode::Tab);
+        key(&mut a, KeyCode::Right);
+        key(&mut a, KeyCode::Enter); // thumbs up
+        assert_eq!(a.status, "reacted 👍 thumbs up");
+        let line = a.reaction_line(&a.open_messages()[2].reactions, true).to_string();
+        assert!(line.contains('👍') && !line.contains('✨'), "{line}");
+    }
+}

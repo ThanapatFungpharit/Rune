@@ -982,3 +982,48 @@ mod tests {
         assert!(shade(100, 100, 300) > shade(299, 100, 300));
     }
 }
+
+#[cfg(test)]
+mod app_tests {
+    use super::*;
+    use crate::test_support::*;
+
+    #[tokio::test]
+    async fn profile_from_name_and_title() {
+        let mut a = app();
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        key(&mut a, KeyCode::Down);
+        key(&mut a, KeyCode::Enter);
+        term.draw(|f| a.draw(f)).unwrap();
+        let (y, from) = a.hit.heads[0].clone();
+        let x = a.hit.conv.x + 2;
+        click(&mut a, x, y);
+        assert_eq!(a.profile, [from]);
+        // Back closes it; the title bar opens the chat's profile.
+        key(&mut a, KeyCode::Esc);
+        assert!(a.profile.is_empty());
+        term.draw(|f| a.draw(f)).unwrap();
+        let t = a.hit.conv_title;
+        click(&mut a, t.x + 3, t.y);
+        assert_eq!(a.profile, ["Ua"]);
+        term.draw(|f| a.draw(f)).unwrap();
+        assert!(a.hit.profile.is_some());
+        // Clicking outside the page closes it.
+        click(&mut a, 0, 0);
+        assert!(a.profile.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_profiles_chat_button_opens_the_chat_for_typing() {
+        let mut a = app();
+        a.names.insert("Ub".into(), "Bob".into());
+        a.open_profile("Ub".into());
+        assert_eq!(a.key_context(), keymap::Ctx::Profile);
+        key(&mut a, KeyCode::Right);
+        key(&mut a, KeyCode::Left);
+        key(&mut a, KeyCode::Enter);
+        assert!(a.profile.is_empty());
+        assert_eq!((a.open.as_deref(), a.focus), (Some("Ub"), Focus::Input));
+        assert_eq!(a.selected_mid().as_deref(), Some("Ub"), "the list follows");
+    }
+}
