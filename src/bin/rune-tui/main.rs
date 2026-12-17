@@ -125,6 +125,8 @@ mod overlays;
 mod plugins;
 mod receipts;
 mod retry;
+#[cfg(test)]
+mod test_support;
 mod theme;
 use albums::media_type;
 use avatar::{Avatar, HEAD_AVATAR, LIST_AVATAR};
@@ -8050,6 +8052,7 @@ fn set_modify_other_keys(on: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::*;
     use rune::MediaKind;
 
     #[tokio::test]
@@ -8344,107 +8347,6 @@ mod tests {
         assert!(!a.avatars.contains_key("Ua"));
         // Kept for the next start.
         assert_eq!(a.store.user("Ua").unwrap().unwrap().name, "Alice");
-    }
-
-    /// A client that signs with `FakeSigner`, so the tests need no ltsm.wasm (no test
-    /// reaches LINE).
-    pub(super) fn test_client(config: Config) -> Client {
-        Client::with_signer(config, rune::Tokens::default(), rune::FakeSigner).unwrap()
-    }
-
-    pub(super) fn app() -> App {
-        let (tx, _rx) = mpsc::unbounded_channel();
-        let mut a = App::new(
-            test_client(Config::default()),
-            "Ume".into(),
-            tx,
-            Store::open_in_memory().unwrap(),
-        );
-        a.no_read_receipts_flag = true;
-        a.thumb_size = 0;
-        for (i, mid) in ["Ua", "Ub"].iter().enumerate() {
-            a.chats.push(ChatEntry {
-                mid: (*mid).into(),
-                ..Default::default()
-            });
-            let msgs = (0..3)
-                .map(|j| UiMsg {
-                    id: format!("{i}{j}"),
-                    from: "Ume".into(),
-                    time: 0,
-                    text: format!("m{j}"),
-                    raw: None,
-                    reply_to: None,
-                    forwarded: false,
-                    reactions: Vec::new(),
-                    unsent: false,
-                    delivered: 0,
-                    written: true,
-                    plain: true,
-                })
-                .collect();
-            a.messages.insert((*mid).into(), msgs);
-        }
-        a
-    }
-
-    fn unread_app(last_seen: Option<&str>, unread: u32) -> App {
-        let mut a = app();
-        let chat = a.chats.iter_mut().find(|c| c.mid == "Ua").unwrap();
-        chat.last_id = Some("3".into());
-        chat.last_seen = last_seen.map(str::to_owned);
-        chat.unread = unread;
-        a.messages.insert(
-            "Ua".into(),
-            [
-                ("1", "last read message"),
-                ("2", "first unread message"),
-                ("3", "second unread message"),
-            ]
-            .into_iter()
-            .map(|(id, text)| UiMsg {
-                id: id.into(),
-                from: "Ub".into(),
-                time: 0,
-                text: text.into(),
-                raw: None,
-                reply_to: None,
-                forwarded: false,
-                reactions: Vec::new(),
-                unsent: false,
-                delivered: 0,
-                written: true,
-                plain: true,
-            })
-            .collect(),
-        );
-        a.open_chat("Ua".into());
-        a
-    }
-
-    fn screen(a: &mut App) -> String {
-        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
-        term.draw(|f| a.draw(f)).unwrap();
-        term.backend()
-            .buffer()
-            .content()
-            .iter()
-            .map(|c| c.symbol())
-            .collect()
-    }
-
-    fn key(a: &mut App, code: KeyCode) {
-        a.on_key(KeyEvent::new(code, KeyModifiers::NONE));
-    }
-
-    fn key_with_modifiers(a: &mut App, code: KeyCode, modifiers: KeyModifiers) {
-        a.on_key(KeyEvent::new(code, modifiers));
-    }
-
-    fn type_text(a: &mut App, text: &str) {
-        for c in text.chars() {
-            key(a, KeyCode::Char(c));
-        }
     }
 
     #[test]
@@ -9753,28 +9655,6 @@ mod tests {
         assert_eq!(page.sel, first);
     }
 
-    /// The main menu's item whose label contains `what`, chosen.
-    fn choose(a: &mut App, what: &str) {
-        let Some(Modal::Menu(m)) = &mut a.modal else {
-            panic!("a menu, not {:?}", a.key_context())
-        };
-        m.sel = m
-            .items
-            .iter()
-            .position(|(l, _)| l.contains(what))
-            .unwrap_or_else(|| {
-                panic!(
-                    "no {what:?} in {:?}",
-                    m.items.iter().map(|i| &i.0).collect::<Vec<_>>()
-                )
-            });
-        key(a, KeyCode::Enter);
-    }
-
-    fn ctrl_x(a: &mut App) {
-        key_with_modifiers(a, KeyCode::Char('x'), KeyModifiers::CONTROL);
-    }
-
     #[test]
     fn ctrl_x_opens_the_main_menu_from_every_main_view_and_while_typing() {
         for focus in [Focus::Chats, Focus::Input, Focus::Messages] {
@@ -9972,15 +9852,6 @@ mod tests {
         key(&mut a, KeyCode::Char('q'));
         assert_eq!(a.viewer.as_deref(), Some("00"));
         assert!(!a.quit);
-    }
-
-    fn click(a: &mut App, x: u16, y: u16) {
-        a.on_mouse(MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Left),
-            column: x,
-            row: y,
-            modifiers: KeyModifiers::NONE,
-        });
     }
 
     #[test]
@@ -10795,17 +10666,6 @@ mod tests {
         assert_eq!(describe(&call, None).unwrap(), "📹 Video call · 1:15");
         call.content_metadata.insert("RESULT".into(), "REJECTED".into());
         assert_eq!(describe(&call, None).unwrap(), "📹 Video call · declined ✗");
-    }
-
-    fn op(v: serde_json::Value) -> Operation {
-        serde_json::from_value(v).unwrap()
-    }
-
-    fn sent(id: &str, from: &str, to: &str, text: &str) -> Message {
-        serde_json::from_value(serde_json::json!({"id": id, "from": from, "to": to,
-            "toType": if to.starts_with('C') { 2 } else { 0 }, "contentType": 0, "text": text,
-            "createdTime": now_ms().to_string()}))
-        .unwrap()
     }
 
     /// The notices `f` would show (tests deliver none).
@@ -11737,42 +11597,6 @@ mod tests {
                 a.modal = None;
             }
         }
-    }
-
-    /// The app with plugins from `dir`, the enabled ones started.
-    fn plugin_app(dir: &std::path::Path) -> App {
-        let mut a = app();
-        a.plugins = plugins::Plugins::new(
-            a.store.clone(),
-            Some(dir.to_owned()),
-            false,
-            keymap::CORE_COMMANDS,
-        );
-        for job in a.plugins.scan() {
-            let fx = a.plugins.loaded(job.run());
-            a.apply_plugin_effects(fx);
-        }
-        settle_plugins(&mut a);
-        a
-    }
-
-    fn enable_now(a: &mut App, id: &str) {
-        let job = a.plugins.enable(id).unwrap();
-        let fx = a.plugins.loaded(job.run());
-        a.apply_plugin_effects(fx);
-        settle_plugins(a);
-    }
-
-    /// Wait for the plugins to answer what they were sent, as the event
-    /// loop would collect their replies.
-    fn settle_plugins(a: &mut App) {
-        let fx = a.plugins.settle();
-        a.apply_plugin_effects(fx);
-    }
-
-    fn submit(a: &mut App, text: &str) {
-        type_text(a, text);
-        key(a, KeyCode::Enter);
     }
 
     #[tokio::test]
@@ -13013,10 +12837,6 @@ mod tests {
         }
     }
 
-    fn ctrl(a: &mut App, c: char) {
-        key_with_modifiers(a, KeyCode::Char(c), KeyModifiers::CONTROL);
-    }
-
     #[tokio::test]
     async fn a_changed_shortcut_answers_at_once_everywhere_it_is_named_and_is_kept() {
         use keymap::Cmd;
@@ -13653,7 +13473,7 @@ mod layout_tests {
 
     #[tokio::test]
     async fn every_window_size_draws() {
-        let mut a = tests::app();
+        let mut a = crate::test_support::app();
         a.open_chat("Ua".into());
         for focus in [Focus::Chats, Focus::Input] {
             a.focus = focus;
@@ -13671,7 +13491,7 @@ mod layout_tests {
 
     #[tokio::test]
     async fn narrow_windows_show_the_focused_pane() {
-        let mut a = tests::app();
+        let mut a = crate::test_support::app();
         a.open_chat("Ua".into());
         a.focus = Focus::Input;
         draw_at(&mut a, 50, 20);
@@ -13688,7 +13508,7 @@ mod layout_tests {
 
     #[tokio::test]
     async fn tiny_windows_say_so() {
-        let mut a = tests::app();
+        let mut a = crate::test_support::app();
         assert!(draw_at(&mut a, 19, 10).contains("small"));
     }
 }
