@@ -15,6 +15,10 @@ all-features = true
 db-urls = ["https://github.com/RustSec/advisory-db"]
 yanked = "warn"
 unmaintained = "workspace"
-# An advisory that does not apply to rune goes here with the reason, e.g.
-# { id = "RUSTSEC-0000-0000", reason = "…" }.
-ignore = []
+# An advisory that does not apply to rune, or that rune accepts for now, goes here
+# with the reason.
+ignore = [
+  # Not a vulnerability: chrono has no maintainer (all versions). rune uses it only for
+  # the TUI's local clock and date formatting; moving to jiff or time is its own change.
+  { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; TUI clock/formatting only, replacement tracked separately" },
+]
