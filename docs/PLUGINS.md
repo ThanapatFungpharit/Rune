@@ -87,7 +87,7 @@ requirement at once:
 ### Shape
 
 ```text
- core (main.rs)                 plugins/mod.rs (Plugins)        plugin's thread (Worker)
+ core (App)                     plugins/mod.rs (Plugins)        plugin's thread (Worker)
  ───────────────                ─────────────────────────       ────────────────────────
  submit "/snip x"  ─command──▶  find owner, build Event ─queue─▶ Sandbox::call(budget)
  on_key Alt-s      ─key──────▶  (returns at once)                 │  wasm: handle(event)
@@ -563,7 +563,7 @@ written directly in the WebAssembly text format.
   pinned plugins reporting newer ones, rolling back, branch tips, commits by
   id, records of the first version still read). The Git tests are skipped
   when `git` is not installed.
-- App (`cargo test --features tui` in `main.rs`): no plugins changes nothing,
+- App (`cargo test --features tui` in `overlays/plugin_ui.rs`): no plugins changes nothing,
   the sample works through the real UI (command → form → view → message line,
   `Alt-s`, help, Settings › Plugins), enabling from its page asks first, a crashing
   plugin is stopped while the app goes on, installing from Git through Settings

@@ -214,3 +214,101 @@ mod tests {
         assert_eq!(media_type(&m), 16);
     }
 }
+
+#[cfg(test)]
+mod app_tests {
+    use super::*;
+    use crate::test_support::*;
+
+    fn album_post(id: &str, t: i64, album: &str, name: &str) -> Message {
+        let mut m = Message {
+            id: id.into(),
+            from: "Ua".into(),
+            to: "Ua".into(),
+            content_type: rune::album::POST_NOTIFICATION,
+            created_time: Some(t),
+            ..Default::default()
+        };
+        for (k, v) in [
+            ("serviceType", "AB"),
+            ("albumId", album),
+            ("albumName", name),
+            ("locKey", "BT"),
+            ("mediaOid", "o1"),
+            ("mediaType", "I"),
+        ] {
+            m.content_metadata.insert(k.into(), v.into());
+        }
+        m
+    }
+
+    #[test]
+    fn albums_come_from_indexed_posts_and_stay_current() {
+        let mut a = app();
+        let mut msgs: Vec<Message> = (1..=500)
+            .map(|i| Message {
+                id: (1000 + i).to_string(),
+                from: "Ua".into(),
+                to: "Ua".into(),
+                created_time: Some(i * 10),
+                text: Some("hi".into()),
+                ..Default::default()
+            })
+            .collect();
+        msgs.push(album_post("2001", 15, "A1", "Old name"));
+        msgs.push(album_post("2002", 25, "A2", "Beach"));
+        msgs.push(album_post("2003", 35, "A1", "Trip"));
+        a.store.put_messages("Ua", &msgs, None).unwrap();
+        let albums = a.albums_of("Ua");
+        let summary: Vec<(&str, &str, usize)> = albums
+            .iter()
+            .map(|x| (x.id.as_str(), x.name.as_str(), x.posts.len()))
+            .collect();
+        assert_eq!(summary, [("A1", "Trip", 2), ("A2", "Beach", 1)]);
+        // A post only in memory (not stored yet) counts; an unsent one does not.
+        let mut ui = to_ui(&album_post("2004", 45, "A3", "New"), None).unwrap();
+        ui.raw = Some(album_post("2004", 45, "A3", "New"));
+        a.messages.get_mut("Ua").unwrap().push(ui);
+        a.store.mark_unsent("2002").unwrap();
+        let ids: Vec<String> = a.albums_of("Ua").into_iter().map(|x| x.id).collect();
+        assert_eq!(ids, ["A3", "A1"]);
+    }
+
+    #[tokio::test]
+    async fn viewing_an_album_photo_loads_only_the_history_up_to_it() {
+        let mut a = app();
+        let mut msgs: Vec<Message> = (1..=300)
+            .map(|i| Message {
+                id: (1000 + i).to_string(),
+                from: "Ua".into(),
+                to: "Ua".into(),
+                created_time: Some(i * 10),
+                text: Some("hi".into()),
+                ..Default::default()
+            })
+            .collect();
+        msgs.insert(100, album_post("1100", 1000, "A1", "Trip"));
+        msgs.retain(|m| m.id != "1100" || m.content_type != 0);
+        a.store.put_messages("Ua", &msgs, None).unwrap();
+        // The open chat shows the newest 50 stored messages.
+        let newest: Vec<UiMsg> = a
+            .store
+            .messages("Ua", 50, None)
+            .unwrap()
+            .iter()
+            .filter_map(stored_to_ui)
+            .collect();
+        a.messages.insert("Ua".into(), newest);
+        a.open = Some("Ua".into());
+        a.view_message("Ua", "1100");
+        let loaded = a.open_messages();
+        assert_eq!(loaded.first().map(|m| m.id.as_str()), Some("1100"));
+        // Contiguous and no more than needed: 1100..=1300.
+        assert_eq!(loaded.len(), 201);
+        assert!(
+            loaded
+                .windows(2)
+                .all(|w| message_id_cmp(&w[0].id, &w[1].id).is_lt())
+        );
+    }
+}

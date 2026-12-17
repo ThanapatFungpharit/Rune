@@ -552,3 +552,408 @@ impl App {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::*;
+
+    /// Settings › Shortcuts › `section`, with the binding of `cmd` selected.
+    fn shortcut_page(a: &mut App, section: &str, cmd: keymap::Cmd) {
+        a.open_settings_at(settings::Tab::Shortcuts);
+        let rows = a.settings_rows_for_test(settings::Tab::Shortcuts);
+        let Some(Modal::Settings(s)) = &mut a.modal else {
+            panic!("settings")
+        };
+        s.sel = rows.iter().position(|r| r == section).expect(section);
+        key(a, KeyCode::Enter);
+        let Some(Modal::Shortcuts(p)) = &mut a.modal else {
+            panic!("the {section} shortcuts, not {:?}", a.key_context())
+        };
+        assert_eq!(keymap::SECTIONS[p.section].title, section);
+        p.sel = keymap::SECTIONS[p.section]
+            .entries()
+            .iter()
+            .position(|(_, b)| b.cmd == cmd)
+            .expect("listed");
+    }
+
+    fn shortcut_state(a: &App) -> shortcuts::State {
+        match &a.modal {
+            Some(Modal::Shortcuts(p)) => p.state.clone(),
+            _ => panic!("the shortcut page, not {:?}", a.key_context()),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_changed_shortcut_answers_at_once_everywhere_it_is_named_and_is_kept() {
+        use keymap::Cmd;
+        let mut a = app();
+        a.open_chat("Ua".into());
+        shortcut_page(&mut a, "Messages", Cmd::Reply);
+        key(&mut a, KeyCode::Enter);
+        assert!(matches!(
+            shortcut_state(&a),
+            shortcuts::State::Capture { add: false }
+        ));
+        assert!(screen(&mut a).contains("press the new key"), "{}", screen(&mut a));
+        // Esc gives up waiting; the page then names the shortcut for keys.json.
+        key(&mut a, KeyCode::Esc);
+        assert_eq!(shortcut_state(&a), shortcuts::State::Browse);
+        let Some(Modal::Shortcuts(p)) = &mut a.modal else {
+            panic!()
+        };
+        p.note = None;
+        assert!(
+            screen(&mut a).contains("“messages.reply” in keys.json"),
+            "{}",
+            screen(&mut a)
+        );
+        key(&mut a, KeyCode::Enter);
+        ctrl(&mut a, 't');
+        assert_eq!(shortcut_state(&a), shortcuts::State::Browse);
+        assert!(screen(&mut a).contains("(default r)"), "{}", screen(&mut a));
+        // Back to Settings, which counts the change, then out.
+        key(&mut a, KeyCode::Esc);
+        assert!(matches!(&a.modal, Some(Modal::Settings(s)) if s.tab == settings::Tab::Shortcuts));
+        assert!(screen(&mut a).contains("1 changed"), "{}", screen(&mut a));
+        key(&mut a, KeyCode::Esc);
+        assert!(a.modal.is_none());
+
+        // In the messages: Ctrl-t replies, r does nothing.
+        a.select_msg(Some(1));
+        key(&mut a, KeyCode::Char('r'));
+        assert_eq!(a.replying, None);
+        a.select_msg(Some(1));
+        ctrl(&mut a, 't');
+        assert_eq!(a.replying.as_deref(), Some("01"));
+        assert!(a.status.contains("Esc cancel"), "{}", a.status);
+        // The message menu and the hint name the new key.
+        a.select_msg(Some(1));
+        assert!(a.hint().contains("Ctrl-t reply"), "{}", a.hint());
+        key(&mut a, KeyCode::Char('m'));
+        let Some(Modal::Menu(m)) = &a.modal else {
+            panic!("message menu")
+        };
+        assert!(
+            m.items.iter().any(|(l, _)| l == "↩ Reply\tCtrl-t"),
+            "{:?}",
+            m.items
+        );
+        a.modal = None;
+
+        // Stored, and the next start answers with it.
+        let stored = a.store.get("setting.keys").unwrap().unwrap();
+        assert!(stored.contains(r#""messages.reply":["ctrl-t"]"#), "{stored}");
+        keymap::install(keymap::Keymap::default());
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let b = App::new(test_client(Config::default()), "Ume".into(), tx, a.store.clone());
+        assert!(b.key_problems.is_empty());
+        let ctrl_t = KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL);
+        assert_eq!(keymap::resolve(keymap::Ctx::Messages, &ctrl_t), Some(Cmd::Reply));
+
+        // Delete puts the default back; nothing is stored then.
+        shortcut_page(&mut a, "Messages", Cmd::Reply);
+        key(&mut a, KeyCode::Delete);
+        assert!(a.keys.is_default());
+        assert_eq!(a.store.get("setting.keys").unwrap(), None);
+        assert_eq!(keymap::resolve(keymap::Ctx::Messages, &ctrl_t), None);
+    }
+
+    #[tokio::test]
+    async fn a_key_in_use_moves_only_when_asked() {
+        use keymap::{Cmd, Ctx, Table};
+        let mut a = app();
+        shortcut_page(&mut a, "Messages", Cmd::Reply);
+        key(&mut a, KeyCode::Enter);
+        key(&mut a, KeyCode::Char('e'));
+        assert!(matches!(shortcut_state(&a), shortcuts::State::Conflict { .. }));
+        assert!(
+            screen(&mut a).contains("already does “react”"),
+            "{}",
+            screen(&mut a)
+        );
+        key(&mut a, KeyCode::Char('n'));
+        assert!(a.keys.is_default(), "kept");
+        // Asked again and moved: React has no key left, and says so.
+        key(&mut a, KeyCode::Enter);
+        key(&mut a, KeyCode::Char('e'));
+        key(&mut a, KeyCode::Enter);
+        let messages = Table::Own(Ctx::Messages);
+        assert_eq!(keymap::display_keys(a.keys.keys(messages, Cmd::Reply)), "e");
+        assert!(a.keys.keys(messages, Cmd::React).is_empty());
+        assert!(
+            screen(&mut a).contains("“react” now has no key"),
+            "{}",
+            screen(&mut a)
+        );
+        assert!(keymap::help_lines(Ctx::Messages).contains(&("—".into(), "react")));
+        // React back to its default clashes with Reply: both rows say so.
+        let Some(Modal::Shortcuts(p)) = &mut a.modal else {
+            panic!()
+        };
+        p.sel += 1;
+        key(&mut a, KeyCode::Backspace);
+        assert!(a.keys.clash(messages, Cmd::React).is_some());
+        let text = screen(&mut a);
+        assert!(
+            text.contains("change one of them") && text.contains("⚠ e"),
+            "{text}"
+        );
+        key(&mut a, KeyCode::Esc);
+        assert!(screen(&mut a).contains("⚠ 1 changed"), "{}", screen(&mut a));
+        // Putting back every default asks first.
+        let rows = a.settings_rows_for_test(settings::Tab::Shortcuts);
+        let Some(Modal::Settings(s)) = &mut a.modal else {
+            panic!()
+        };
+        s.sel = rows
+            .iter()
+            .position(|r| r.starts_with("Put back every default"))
+            .unwrap();
+        key(&mut a, KeyCode::Enter);
+        assert!(matches!(a.modal, Some(Modal::Confirm(_))));
+        key(&mut a, KeyCode::Char('y'));
+        assert!(a.keys.is_default());
+        assert!(matches!(&a.modal, Some(Modal::Settings(s)) if s.tab == settings::Tab::Shortcuts));
+    }
+
+    #[tokio::test]
+    async fn the_new_key_is_checked_and_waiting_takes_every_key() {
+        use keymap::Cmd;
+        let mut a = app();
+        shortcut_page(&mut a, "Message line", Cmd::Back);
+        key(&mut a, KeyCode::Enter);
+        key_with_modifiers(&mut a, KeyCode::Char('q'), KeyModifiers::ALT);
+        assert!(screen(&mut a).contains("kept for plugins"), "{}", screen(&mut a));
+        key(&mut a, KeyCode::Char('q'));
+        assert!(screen(&mut a).contains("typed as text"), "{}", screen(&mut a));
+        assert!(
+            matches!(shortcut_state(&a), shortcuts::State::Capture { .. }),
+            "still waiting"
+        );
+        // Even Ctrl-c is a candidate, not quitting (Quit has it: asked first).
+        ctrl(&mut a, 'c');
+        assert!(!a.quit);
+        assert!(matches!(shortcut_state(&a), shortcuts::State::Conflict { .. }));
+        key(&mut a, KeyCode::Esc);
+        // And F1 is not help while waiting.
+        key(&mut a, KeyCode::Enter);
+        key(&mut a, KeyCode::F(1));
+        assert!(matches!(shortcut_state(&a), shortcuts::State::Conflict { .. }));
+        key(&mut a, KeyCode::Esc);
+        key(&mut a, KeyCode::Enter);
+        key(&mut a, KeyCode::Esc);
+        assert_eq!(shortcut_state(&a), shortcuts::State::Browse);
+        assert!(a.keys.is_default());
+        // `a` adds a key beside the others; Tab moves to the next screen.
+        key(&mut a, KeyCode::Char('a'));
+        ctrl(&mut a, 'q');
+        let line = keymap::Table::Own(keymap::Ctx::Compose);
+        assert_eq!(keymap::display_keys(a.keys.keys(line, Cmd::Back)), "Esc/Ctrl-q");
+        key(&mut a, KeyCode::Tab);
+        assert!(
+            screen(&mut a).contains("Shortcuts › Text fields"),
+            "{}",
+            screen(&mut a)
+        );
+        // The editor's own help says its keys stay.
+        key(&mut a, KeyCode::Char('?'));
+        assert!(
+            screen(&mut a).contains("These keys cannot be changed"),
+            "{}",
+            screen(&mut a)
+        );
+    }
+
+    #[tokio::test]
+    async fn default_keys_run_ignores_the_saved_shortcuts_but_keeps_them() {
+        use keymap::{Cmd, Ctx, Table};
+        let store = Store::open_in_memory().unwrap();
+        store
+            .set(
+                "setting.keys",
+                r#"{"messages.reply":["ctrl-t"],"messages.bogus":["x"]}"#,
+            )
+            .unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut a = App::new(test_client(Config::default()), "Ume".into(), tx, store);
+        assert_eq!(a.key_problems.len(), 1, "{:?}", a.key_problems);
+        let ctrl_t = KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL);
+        assert_eq!(keymap::resolve(Ctx::Messages, &ctrl_t), Some(Cmd::Reply));
+        a.use_default_keys(true);
+        assert_eq!(keymap::resolve(Ctx::Messages, &ctrl_t), None);
+        let r = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE);
+        assert_eq!(keymap::resolve(Ctx::Messages, &r), Some(Cmd::Reply));
+        // The page shows (and edits) the saved ones, saying when they apply.
+        let rows = a.settings_rows_for_test(settings::Tab::Shortcuts);
+        assert!(rows.iter().any(|r| r.contains("--default-keys")), "{rows:?}");
+        assert!(rows.iter().any(|r| r.contains("messages.bogus")), "{rows:?}");
+        shortcut_page(&mut a, "Messages", Cmd::React);
+        key(&mut a, KeyCode::Enter);
+        ctrl(&mut a, 'e');
+        assert_eq!(
+            keymap::display_keys(a.keys.keys(Table::Own(Ctx::Messages), Cmd::React)),
+            "Ctrl-e"
+        );
+        let ctrl_e = KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL);
+        assert_eq!(
+            keymap::resolve(Ctx::Messages, &ctrl_e),
+            None,
+            "from the next start"
+        );
+        assert!(a.store.get("setting.keys").unwrap().unwrap().contains("ctrl-e"));
+        assert!(a.key_problems.is_empty(), "the bad entry is not stored any more");
+    }
+
+    #[tokio::test]
+    async fn clicks_and_the_wheel_do_what_they_did_whatever_the_keys() {
+        use keymap::{Cmd, Ctx, Table};
+        let mut a = app();
+        let mut map = keymap::Keymap::default();
+        map.set(Table::Own(Ctx::Menu), Cmd::Confirm, vec![]);
+        map.set(Table::Own(Ctx::Menu), Cmd::Down, vec![]);
+        map.set(
+            Table::Global,
+            Cmd::Settings,
+            vec![keymap::Key::of(&KeyEvent::new(
+                KeyCode::Char('e'),
+                KeyModifiers::CONTROL,
+            ))],
+        );
+        keymap::install(map);
+        ctrl_x(&mut a);
+        let text = screen(&mut a);
+        assert!(text.contains("Ctrl-e") && !text.contains("Ctrl-s"), "{text}");
+        let Some(Modal::Menu(m)) = &a.modal else {
+            panic!("main menu")
+        };
+        let i = m.items.iter().position(|(l, _)| l.contains("Settings")).unwrap();
+        // Enter chooses nothing now, the wheel still moves, a click chooses.
+        key(&mut a, KeyCode::Enter);
+        assert!(matches!(a.modal, Some(Modal::Menu(_))));
+        a.on_mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(matches!(&a.modal, Some(Modal::Menu(m)) if m.sel == 1));
+        let y = a.hit.modal_rows.iter().find(|r| r.1 == i).unwrap().0;
+        let x = a.hit.modal.unwrap().x + 2;
+        click(&mut a, x, y);
+        assert!(
+            matches!(a.modal, Some(Modal::Settings(_))),
+            "{:?}",
+            a.key_context()
+        );
+        // The welcome screen and plugin notices name the keys as they are.
+        a.modal = None;
+        assert!(screen(&mut a).contains("Ctrl-x"));
+        assert_eq!(keymap::via_menu("Plugins"), "Ctrl-x › Plugins");
+    }
+
+    #[tokio::test]
+    async fn shortcuts_are_also_kept_in_a_file_that_wins_at_start() {
+        use keymap::{Cmd, Ctx, Table};
+        let dir = std::env::temp_dir().join(format!("rune-keys-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("rune").join("keys.json");
+        let reply = |a: &App| keymap::display_keys(a.keys.keys(Table::Own(Ctx::Messages), Cmd::Reply));
+        // A change made before there was a file goes into it.
+        let mut a = app();
+        shortcut_page(&mut a, "Messages", Cmd::Reply);
+        key(&mut a, KeyCode::Enter);
+        ctrl(&mut a, 't');
+        a.use_keys_file(file.clone());
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(
+            text.contains("\"_about\"") && text.contains("\"ctrl-t\""),
+            "{text}"
+        );
+        // Every change is written to it.
+        shortcut_page(&mut a, "Messages", Cmd::React);
+        key(&mut a, KeyCode::Enter);
+        ctrl(&mut a, 'e');
+        assert!(std::fs::read_to_string(&file).unwrap().contains("messages.react"));
+        // Edited by hand, then read again from Settings › Shortcuts.
+        std::fs::write(&file, r#"{"messages.reply": ["ctrl-y"], "messages.nope": ["z"]}"#).unwrap();
+        a.modal = None;
+        a.open_settings_at(settings::Tab::Shortcuts);
+        let rows = a.settings_rows_for_test(settings::Tab::Shortcuts);
+        assert!(
+            rows.iter().any(|r| r.contains(&format!(
+                "{}: edit it",
+                std::path::Path::new("rune").join("keys.json").display()
+            ))),
+            "{rows:?}"
+        );
+        let Some(Modal::Settings(s)) = &mut a.modal else {
+            panic!()
+        };
+        s.sel = rows.iter().position(|r| r == "Read keys.json again").unwrap();
+        key(&mut a, KeyCode::Enter);
+        assert!(a.status.contains("1 changed shortcut"), "{}", a.status);
+        assert_eq!(reply(&a), "Ctrl-y");
+        assert!(a.keys.keys(Table::Own(Ctx::Messages), Cmd::React) == [keymap::parse_key("e").unwrap()]);
+        assert!(
+            a.settings_rows_for_test(settings::Tab::Shortcuts)
+                .iter()
+                .any(|r| r.contains("messages.nope"))
+        );
+        let ctrl_y = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL);
+        assert_eq!(keymap::resolve(Ctx::Messages, &ctrl_y), Some(Cmd::Reply));
+
+        // At the next start the file wins over the store.
+        let store = a.store.clone();
+        store
+            .set("setting.keys", r#"{"messages.reply":["ctrl-q"]}"#)
+            .unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut b = App::new(test_client(Config::default()), "Ume".into(), tx, store.clone());
+        assert_eq!(reply(&b), "Ctrl-q");
+        b.use_keys_file(file.clone());
+        assert_eq!(reply(&b), "Ctrl-y");
+        assert!(
+            store.get("setting.keys").unwrap().unwrap().contains("ctrl-y"),
+            "the store follows"
+        );
+
+        // A file half-way through an edit is neither used nor overwritten.
+        std::fs::write(&file, "{ \"messages.reply\": [").unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut c = App::new(test_client(Config::default()), "Ume".into(), tx, store.clone());
+        c.use_keys_file(file.clone());
+        assert_eq!(reply(&c), "Ctrl-y", "the stored ones are used");
+        assert!(
+            c.key_problems.iter().any(|p| p.contains("unreadable")),
+            "{:?}",
+            c.key_problems
+        );
+        shortcut_page(&mut c, "Messages", Cmd::Reply);
+        key(&mut c, KeyCode::Delete);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{ \"messages.reply\": [");
+        assert!(
+            c.key_problems.iter().any(|p| p.contains("unreadable")),
+            "still said"
+        );
+
+        // A symlinked file (dotfile managers) is written where it points.
+        #[cfg(unix)]
+        {
+            let real = dir.join("dotfiles-keys.json");
+            std::fs::write(&real, "{}").unwrap();
+            let link = dir.join("linked").join("keys.json");
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            let mut d = app();
+            d.use_keys_file(link.clone());
+            shortcut_page(&mut d, "Messages", Cmd::Reply);
+            key(&mut d, KeyCode::Enter);
+            ctrl(&mut d, 't');
+            assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+            assert!(std::fs::read_to_string(&real).unwrap().contains("ctrl-t"));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

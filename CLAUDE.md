@@ -58,7 +58,7 @@ XDG on Unix, `%LOCALAPPDATA%`/`%APPDATA%` on Windows, an absolute `XDG_*` wins e
 Tests that run `ltsm.wasm` (`tests/ltsm.rs`, `e2ee::key_cache_tests`, QR login in `client_mock`) carry
 `#[cfg_attr(not(feature = "ltsm-tests"), ignore = "needs ltsm.wasm")]`: without the feature they are
 reported as ignored. Every other test builds its client with `Client::with_signer(…, FakeSigner)` (the
-TUI's `tests::test_client`) and must not need the file; mocks compare `x-hmac` with
+TUI's `test_support::test_client`) and must not need the file; mocks compare `x-hmac` with
 `FakeSigner::signature`. CI runs with `ltsm-tests` when it can get the 3.7.2 wasm.
 
 Opt-in (`#[ignore]`) tests need a real logged-in `session.json` (never committed)
@@ -218,7 +218,18 @@ owner-only (`make_secret_files_private`) and says once how the login is kept (`p
 against the wall clock until shortly before the token's refresh time, and
 restarts its wait whenever `subscribe_tokens` fires.
 
-**TUI (`src/bin/rune-tui/`).** `main.rs` holds the `App` and the event loop;
+**TUI (`src/bin/rune-tui/`).** `main.rs` holds the shared state (`App`, `AppEvent` and their types),
+`App::new` and `main`; `App`'s methods live by area in `impl App` blocks in sibling modules:
+`terminal` (start-up, terminal modes, the run loop, signals), `login` (QR login, `find_login`/`LoginHome`,
+secret files), `sync` (start-up merge of `getMessageBoxes`, the operation stream), `events` (`AppEvent`s,
+retries, `App::saved`), `keys` (key/mouse/paste dispatch, held modifiers), `draw` (main views, status line),
+`chat_list` (rows, search, pins, invitations), `conversation` (the open chat: history, drafts, the selected
+message's actions), `sending` (`submit`, `/` commands, `send_outgoing`), `reading` (read receipts,
+`mark_seen`), `names` (`learn_names`/`learn_pictures`, `resolve_names`), `media` (thumbnails, viewer,
+downloads), `files` (saving, the view cache, openers), `messages` (`describe`, `to_ui`), `text` (wrapping,
+bubbles, SARA AM) and `notice` (also `maybe_notify`/`notify_later`). Each module's tests sit beside it, on
+the shared fixtures in `test_support` (`app()`, `screen`, `key`, `settle_plugins`, …); tests that drive an
+overlay live in that overlay's module. A new method goes in the module of its area, not in `main.rs`;
 `graphics/` holds picture code (`picture`, `piccache`, `cells`, `anim`, `avatar`, `fetchq`),
 `overlays/` the screens drawn over the chat (`modal`, `attach`, `stickers`,
 `settings`, `profile`, `albums`, `plugin_ui`); `input`, `keymap`, `links` sit
@@ -234,7 +245,7 @@ job's success or failure never reschedules another. Writes of user data to the s
 puts a failure on the status line (cache writes stay best effort). A status message clears on
 the next key, click or paste once it has been drawn for 8 s (30 s if `status_is_error`):
 `App::expire_status`, never on a timer, so nothing goes while the user is away. `cli.rs` parses the
-options (strict; `--log` sets up `tracing-subscriber`); `main::read_session` only logs
+options (strict; `--log` sets up `tracing-subscriber`); `login::find_login` only logs
 in when the session file is missing. SIGTERM/SIGHUP quit like the quit key (`spawn_signal_watch` →
 `AppEvent::Terminate`; a second one exits at once), and a terminal error ends `run`'s loop rather
 than returning early, so the open draft is saved and plugins shut down either way. Notifications go through `notice.rs`: pure wording (`gist`, `message_notice`, …:
@@ -297,7 +308,7 @@ every context the binding answers in) moves only after a yes; `Keymap::clash` fl
 Mouse clicks and the wheel act through `App::modal_cmd(Cmd)`, never a synthesized key, so they work
 whatever the keys are. `App::available` filters the status-line hints by what the selection allows; every hint is
 fitted to its width by `keymap::fit_hint` (whole entries dropped from the end, then `…`; the help
-key always kept — `main::status_line`, `frame_hint` for overlay frames), and
+key always kept — `draw::status_line`, `frame_hint` for overlay frames), and
 the keymap tests pin one meaning per key and no redundant alternatives. `keymap::COMMANDS`
 lists the message line's `/` commands for its help screen — keep it in step with `App::submit`.
 `Ctrl-x` (main menu) is hinted first in every main view.
@@ -325,7 +336,7 @@ line break instead of sending). `ratatui-image` is built without its default
 `chafa` feature (needs a system C library). Thai/Lao SARA AM (`ำ`) joins its letter into one two-column ratatui cell that
 WezTerm and other grapheme-aware terminals draw one column wide, shifting the row's marks: `App::draw`
 ends with `split_spacing_marks`, which re-lays such cells as `cell_safe` text (NIKHAHIT + SARA AA, one
-column per cell), and `wrap`/`TextInput::rows` never break before it (`joins_previous`). Without the kitty keyboard protocol `main::start` turns on
+column per cell), and `wrap`/`TextInput::rows` never break before it (`joins_previous`). Without the kitty keyboard protocol `terminal::start` turns on
 xterm's modifyOtherKeys (`set_modify_other_keys`, undone in `disable_terminal_modes`) so Shift-Enter
 arrives as `ESC [27;2;13~`; crossterm drops those, so `vendor/crossterm` (`[patch.crates-io]`, CRLF
 files — keep their line endings) parses them (`vendor/crossterm/RUNE-PATCH.md`). The new-line hint
