@@ -33,7 +33,11 @@ make check                                     # all of the above checks: fmt, c
 ```
 
 Workflow actions are pinned to full commit SHAs with the version in a comment (`@<sha> # v7.0.1`);
-update both together. Releases: a pushed tag `vX.Y.Z` (must equal `Cargo.toml`'s version; a `-suffix` makes it a pre-release) runs `.github/workflows/release.yml`:
+update both together (Dependabot does, `.github/dependabot.yml`, except `dtolnay/rust-toolchain`, which
+tracks its `stable` branch). Dependabot also proposes Cargo updates for the three lockfiles (rune,
+`plugin-sdk`, `plugins/snippets`; never crossterm, which is vendored). `.github/workflows/advisories.yml`
+checks those lockfiles against RustSec with cargo-deny (`deny.toml`) on every PR and push and daily;
+an advisory that does not apply goes in `deny.toml`'s `ignore` with its reason. Releases: a pushed tag `vX.Y.Z` (must equal `Cargo.toml`'s version; a `-suffix` makes it a pre-release) runs `.github/workflows/release.yml`:
 native builds for x86_64/aarch64 Linux (Ubuntu 22.04: glibc 2.35) and macOS (11.0+), each test-installed
 with `install.sh`, published with `SHA256SUMS` and `install.sh`. Archive names carry no version (so
 `releases/latest/download/` works); their folder is a prefix tree made by `make install PREFIX= DESTDIR=…`,
