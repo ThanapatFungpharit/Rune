@@ -757,6 +757,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::draw::highlighted;
     use crate::test_support::*;
 
     #[test]

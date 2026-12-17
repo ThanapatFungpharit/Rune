@@ -236,6 +236,7 @@ pub fn bubble(text: &str, max_w: usize, right: bool, border: Style, body: Style)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::draw::highlighted;
     use crate::test_support::*;
 
     #[test]
