@@ -5,7 +5,7 @@
 use crate::*;
 
 /// What to show for a message.
-pub fn describe(m: &Message, e2ee_error: Option<&str>) -> Option<String> {
+fn describe(m: &Message, e2ee_error: Option<&str>) -> Option<String> {
     if let Some(e) = e2ee_error {
         return Some(format!("🔒 [cannot decrypt: {e}]"));
     }
@@ -138,4 +138,31 @@ pub fn stored_to_ui(sm: &rune::store::StoredMessage) -> Option<UiMsg> {
 /// Chat-list summary of a message.
 pub fn preview_of(m: &Message) -> String {
     describe(m, None).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn describes_messages() {
+        let mut m = Message {
+            content_type: ct::FILE,
+            ..Default::default()
+        };
+        m.content_metadata.insert("FILE_NAME".into(), "a.pdf".into());
+        assert_eq!(describe(&m, None).unwrap(), "📎 [file a.pdf]");
+        m.content_type = 18;
+        assert!(describe(&m, None).is_none());
+
+        let mut call = Message {
+            content_type: ct::CALL,
+            ..Default::default()
+        };
+        call.content_metadata.insert("TYPE".into(), "V".into());
+        call.content_metadata.insert("DURATION".into(), "75000".into());
+        assert_eq!(describe(&call, None).unwrap(), "📹 Video call · 1:15");
+        call.content_metadata.insert("RESULT".into(), "REJECTED".into());
+        assert_eq!(describe(&call, None).unwrap(), "📹 Video call · declined ✗");
+    }
 }
