@@ -532,6 +532,14 @@ ones (live; `"0"` or no key on static ones). The public sticker CDN serves
 the animation at `stickershop/v1/sticker/{STKID}/android/sticker_animation.png`
 (and `iPhone/sticker_animation@2x.png`) as an APNG (`acTL` chunk, live).
 
+**CgBI sticker pictures.** The built-in packs (`STKPKGID` 1–4, `STKVER`
+100; e.g. `STKID` 4, 13, 16, 113) serve `iPhone/sticker.png` and
+`iPhone/sticker@2x.png` as Apple's "iPhone-optimised" PNGs (a `CgBI` chunk
+before `IHDR`), which standard decoders refuse; their `android/sticker.png`
+is a plain PNG (live, Dec 2026). Newer packs serve plain PNGs on every path.
+`download_sticker` falls back to `android/sticker.png` when the @2x picture
+is CgBI.
+
 **Stream replay.** Replaying from 300 revisions back delivered 288
 operations at once. A replay from 3 000 back delivered nothing within 40 s (not investigated further); a client that
 falls that far behind should
