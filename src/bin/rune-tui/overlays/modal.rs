@@ -2442,3 +2442,274 @@ mod tests {
         assert_eq!(p.visible(), [0, 2]);
     }
 }
+
+#[cfg(test)]
+mod app_tests {
+    use super::*;
+    use crate::test_support::*;
+
+    #[test]
+    fn people_picker_filter_edits_at_the_cursor() {
+        let mut a = app();
+        a.modal = Some(Modal::Pick(modal::Pick {
+            title: String::new(),
+            kind: modal::PickKind::ShareContact,
+            options: vec![
+                ("U1".into(), "Alice".into()),
+                ("U2".into(), "Bob".into()),
+                ("U3".into(), "อลิส".into()),
+            ],
+            chosen: vec![],
+            filter: TextInput::default(),
+            sel: 0,
+            single: false,
+        }));
+        let pick = |a: &App| match &a.modal {
+            Some(Modal::Pick(p)) => (p.filter.as_str().to_owned(), p.visible(), p.sel),
+            _ => panic!("the picker closed"),
+        };
+        type_text(&mut a, "ace");
+        assert_eq!(pick(&a).1, Vec::<usize>::new());
+        key(&mut a, KeyCode::Down);
+        key(&mut a, KeyCode::Left);
+        key(&mut a, KeyCode::Left);
+        type_text(&mut a, "li");
+        assert_eq!(pick(&a), ("alice".into(), vec![0], 0));
+        key(&mut a, KeyCode::Home);
+        key(&mut a, KeyCode::Delete);
+        key(&mut a, KeyCode::End);
+        key(&mut a, KeyCode::Backspace);
+        assert_eq!(pick(&a).0, "lic");
+        // Thai with combining marks: one step over each cluster.
+        for _ in 0..3 {
+            key(&mut a, KeyCode::Backspace);
+        }
+        type_text(&mut a, "ลิส");
+        assert_eq!(pick(&a).1, vec![2]);
+        // Two steps left is the start; Delete takes ล with its vowel mark.
+        key(&mut a, KeyCode::Left);
+        key(&mut a, KeyCode::Left);
+        key(&mut a, KeyCode::Delete);
+        assert_eq!(pick(&a).0, "ส");
+    }
+
+    #[test]
+    fn ctrl_x_opens_the_main_menu_from_every_main_view_and_while_typing() {
+        for focus in [Focus::Chats, Focus::Input, Focus::Messages] {
+            let mut a = app();
+            a.open_chat("Ua".into());
+            a.focus = focus;
+            ctrl_x(&mut a);
+            let Some(Modal::Menu(m)) = &a.modal else {
+                panic!("main menu from {focus:?}")
+            };
+            let labels: Vec<&str> = m.items.iter().map(|i| i.0.as_str()).collect();
+            // The open chat comes first; every screen is reachable, with its key.
+            assert!(labels[0].contains("Ctrl-g"), "{labels:?}");
+            for want in [
+                "Settings\tCtrl-s",
+                "Plugins",
+                "Pin lists",
+                "My profile",
+                "Accounts",
+                "New group",
+                "Quit\tCtrl-c",
+            ] {
+                assert!(labels.iter().any(|l| l.contains(want)), "{want} in {labels:?}");
+            }
+            assert_eq!(a.input.as_str(), "", "Ctrl-x types nothing");
+        }
+        // Without an open chat, no chat entries.
+        let mut a = app();
+        ctrl_x(&mut a);
+        let Some(Modal::Menu(m)) = &a.modal else {
+            panic!("main menu")
+        };
+        assert!(
+            m.items
+                .iter()
+                .all(|(l, _)| !l.contains("Ctrl-g") && !l.contains("Ctrl-o"))
+        );
+        // It draws, shortcuts included, wide and narrow.
+        for (w, h) in [(100, 30), (30, 10)] {
+            let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+            term.draw(|f| a.draw(f)).unwrap();
+        }
+        assert!(screen(&mut a).contains("Ctrl-s"), "{}", screen(&mut a));
+        choose(&mut a, "Quit");
+        assert!(a.quit);
+    }
+
+    #[tokio::test]
+    async fn main_menu_items_go_where_they_say() {
+        let mut a = app();
+        ctrl_x(&mut a);
+        choose(&mut a, "Plugins");
+        assert!(matches!(&a.modal, Some(Modal::Settings(s)) if s.tab == settings::Tab::Plugins));
+        a.modal = None;
+        ctrl_x(&mut a);
+        choose(&mut a, "Settings");
+        assert!(matches!(&a.modal, Some(Modal::Settings(s)) if s.tab == settings::Tab::Notifications));
+        a.modal = None;
+        ctrl_x(&mut a);
+        choose(&mut a, "Pin lists");
+        assert!(matches!(&a.modal, Some(Modal::Menu(m)) if m.title.contains("Pin lists")));
+        a.modal = None;
+        ctrl_x(&mut a);
+        choose(&mut a, "Find a chat");
+        assert!(a.searching && a.modal.is_none());
+        a.end_search();
+        ctrl_x(&mut a);
+        choose(&mut a, "Keyboard shortcuts");
+        assert!(matches!(
+            &a.modal,
+            Some(Modal::Help {
+                ctx: keymap::Ctx::ChatList,
+                ..
+            })
+        ));
+        a.modal = None;
+        a.no_read_receipts_flag = false;
+        let before = a.read_receipts();
+        ctrl_x(&mut a);
+        choose(&mut a, "Read receipts");
+        assert_ne!(a.read_receipts(), before);
+    }
+
+    #[tokio::test]
+    async fn menus_drive_group_actions() {
+        let mut a = app();
+        a.contacts.insert("Ua".into(), "Alice".into());
+        a.contacts.insert("Ub".into(), "Bob".into());
+        a.chats.insert(
+            0,
+            ChatEntry {
+                mid: "Cg".into(),
+                ..Default::default()
+            },
+        );
+        a.names.insert("Cg".into(), "Trip".into());
+        a.members.insert("Cg".into(), vec!["Ume".into(), "Ua".into()]);
+        a.list.select(Some(0));
+        key(&mut a, KeyCode::Char('m'));
+        let Some(Modal::Menu(m)) = &a.modal else {
+            panic!("chat menu")
+        };
+        let labels: Vec<&str> = m.items.iter().map(|i| i.0.as_str()).collect();
+        assert!(labels.iter().any(|l| l.contains("Invite")) && labels.iter().any(|l| l.contains("Leave")));
+        // "Invite friends…" lists only people who are not members yet.
+        choose(&mut a, "Invite");
+        let Some(Modal::Pick(p)) = &a.modal else {
+            panic!("invite picker")
+        };
+        assert_eq!(p.options, [("Ub".to_owned(), "Bob".to_owned())]);
+        key(&mut a, KeyCode::Esc);
+        assert!(a.modal.is_none());
+
+        // Leave asks first; "n" cancels.
+        a.run_action(Action::ConfirmLeave("Cg".into()));
+        assert!(matches!(a.modal, Some(Modal::Confirm { .. })));
+        key(&mut a, KeyCode::Char('n'));
+        assert!(a.modal.is_none() && a.chats.iter().any(|c| c.mid == "Cg"));
+        a.on_event(AppEvent::Left("Cg".into(), Ok(())));
+        assert!(a.chats.iter().all(|c| c.mid != "Cg"));
+
+        // New group: name form, then member picker.
+        key(&mut a, KeyCode::Char('n'));
+        for c in "Pals".chars() {
+            key(&mut a, KeyCode::Char(c));
+        }
+        key(&mut a, KeyCode::Enter);
+        let Some(Modal::Pick(p)) = &a.modal else {
+            panic!("member picker")
+        };
+        assert_eq!(p.kind, modal::PickKind::NewGroup("Pals".into()));
+        key(&mut a, KeyCode::Esc);
+        let chat: Chat =
+            serde_json::from_value(serde_json::json!({"chatMid": "Cnew", "chatName": "Pals"})).unwrap();
+        a.on_event(AppEvent::GroupCreated(Ok(chat.clone()), vec!["Ua".into()]));
+        assert_eq!(a.open.as_deref(), Some("Cnew"));
+        assert_eq!(a.store.chat("Cnew").unwrap().unwrap().name, "Pals");
+        assert_eq!(a.members["Cnew"], [a.me.clone()]);
+        assert_eq!(a.invitees["Cnew"], ["Ua".to_owned()]);
+        // A repeated/late confirmation never lists the group twice.
+        a.on_event(AppEvent::GroupCreated(Ok(chat), vec!["Ua".into()]));
+        assert_eq!(a.chats.iter().filter(|c| c.mid == "Cnew").count(), 1);
+        // Failure keeps the list unchanged and says why.
+        a.on_event(AppEvent::GroupCreated(Err("boom".into()), vec![]));
+        assert!(a.status.contains("could not create the group: boom"));
+
+        // Blank or over-long names are refused in the form, keeping it open.
+        a.modal = None;
+        a.run_action(Action::NewGroup);
+        key(&mut a, KeyCode::Char(' '));
+        key(&mut a, KeyCode::Enter);
+        let Some(Modal::Form(f)) = &a.modal else {
+            panic!("name form stays open")
+        };
+        assert!(f.error.is_some());
+        for _ in 0..60 {
+            key(&mut a, KeyCode::Char('x'));
+        }
+        key(&mut a, KeyCode::Enter);
+        assert!(matches!(&a.modal, Some(Modal::Form(f)) if f.error.is_some()));
+        // Nobody to invite: the form (and the typed name) survives.
+        a.modal = None;
+        a.contacts.clear();
+        a.run_action(Action::NewGroup);
+        for c in " Pals ".chars() {
+            key(&mut a, KeyCode::Char(c));
+        }
+        key(&mut a, KeyCode::Enter);
+        let Some(Modal::Form(f)) = &a.modal else {
+            panic!("name form stays open")
+        };
+        assert_eq!(f.fields[0].value, " Pals ");
+        assert!(f.error.as_deref().is_some_and(|e| e.contains("loading")));
+        a.modal = None;
+        a.on_event(AppEvent::Muted("Cnew".into(), true, Ok(())));
+        assert!(a.store.chat("Cnew").unwrap().unwrap().muted);
+    }
+
+    #[tokio::test]
+    async fn destructive_confirmations_start_on_cancel() {
+        let mut a = app();
+        a.chats.push(ChatEntry {
+            mid: "Cg".into(),
+            ..Default::default()
+        });
+        a.run_action(Action::ConfirmLeave("Cg".into()));
+        key(&mut a, KeyCode::Enter);
+        assert!(a.modal.is_none() && a.status == "cancelled");
+        let screen_text = {
+            a.run_action(Action::ConfirmLeave("Cg".into()));
+            screen(&mut a)
+        };
+        assert!(
+            screen_text.contains("Leave (y)") && screen_text.contains("Cancel (n)"),
+            "{screen_text}"
+        );
+        key(&mut a, KeyCode::Left);
+        key(&mut a, KeyCode::Enter);
+        assert!(a.status.starts_with("leaving"), "{}", a.status);
+        // `y` answers directly; Tab moves between the buttons.
+        a.run_action(Action::ConfirmLeave("Cg".into()));
+        key(&mut a, KeyCode::Tab);
+        assert!(matches!(&a.modal, Some(Modal::Confirm(c)) if c.yes));
+        key(&mut a, KeyCode::Tab);
+        key(&mut a, KeyCode::Char('y'));
+        assert!(a.modal.is_none() && a.status.starts_with("leaving"));
+        // The buttons can be clicked.
+        a.run_action(Action::ConfirmLeave("Cg".into()));
+        screen(&mut a);
+        let (r, _) = a
+            .hit
+            .confirm_buttons
+            .iter()
+            .copied()
+            .find(|(_, yes)| !yes)
+            .unwrap();
+        click(&mut a, r.x, r.y);
+        assert!(a.modal.is_none() && a.status == "cancelled");
+    }
+}

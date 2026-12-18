@@ -313,3 +313,107 @@ mod tests {
         assert_eq!((b.as_str(), h.as_str(), a.as_str()), ("one ", "two", " three"));
     }
 }
+
+#[cfg(test)]
+mod app_tests {
+    use super::*;
+    use crate::test_support::*;
+
+    /// The next search result the app posts (other events are dropped).
+    async fn found(rx: &mut mpsc::UnboundedReceiver<AppEvent>) -> Box<find::Found> {
+        loop {
+            match tokio::time::timeout(Duration::from_secs(10), rx.recv()).await {
+                Ok(Some(AppEvent::Found(f))) => return f,
+                Ok(Some(_)) => continue,
+                other => panic!("no search result: {}", other.is_ok()),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn search_in_a_chat_lists_stored_matches_and_shows_the_chosen_one() {
+        let store = Store::open_in_memory().unwrap();
+        let text = |i: i64| match i {
+            150 => "the Secret word",
+            390 => "secret again",
+            _ => "chatter",
+        };
+        let msgs: Vec<Message> = (1..=400)
+            .map(|i| {
+                serde_json::from_value(serde_json::json!({
+                    "id": i.to_string(), "from": if i % 2 == 0 { "Ume" } else { "Ua" }, "to": "Ua",
+                    "toType": 0, "contentType": 0, "text": text(i),
+                    "createdTime": (1_000_000 + i * 1000).to_string()
+                }))
+                .unwrap()
+            })
+            .collect();
+        store.put_messages("Ua", &msgs, None).unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut a = App::new(test_client(Config::default()), "Ume".into(), tx, store);
+        a.names.insert("Ua".into(), "Alice".into());
+        a.open_chat("Ua".into());
+        assert!(
+            !a.open_messages().iter().any(|m| m.id == "150"),
+            "older than what is loaded"
+        );
+        a.select_msg(Some(a.open_messages().len() - 1));
+        key(&mut a, KeyCode::Char('/'));
+        assert_eq!(a.key_context(), keymap::Ctx::Find);
+        assert!(screen(&mut a).contains("type to search"), "{}", screen(&mut a));
+        type_text(&mut a, "SECRET");
+        // Every change searched; only the answer to the last one is shown.
+        while matches!(&a.modal, Some(Modal::Find(f)) if f.busy) {
+            let f = found(&mut rx).await;
+            a.on_event(AppEvent::Found(f));
+        }
+        let Some(Modal::Find(f)) = &a.modal else {
+            panic!("search")
+        };
+        assert_eq!(f.searched.as_deref(), Some("SECRET"));
+        assert_eq!(
+            f.hits.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
+            ["390", "150"]
+        );
+        let text = screen(&mut a);
+        assert!(
+            text.contains("2 matches") && text.contains("Secret word"),
+            "{text}"
+        );
+        // A stale result does not replace it.
+        a.on_found(find::Found {
+            chat: "Ua".into(),
+            seq: 1,
+            query: "S".into(),
+            hits: Ok(vec![]),
+        });
+        assert!(matches!(&a.modal, Some(Modal::Find(f)) if f.hits.len() == 2));
+        key(&mut a, KeyCode::Down);
+        key(&mut a, KeyCode::Enter);
+        assert!(a.modal.is_none());
+        assert_eq!(a.selected_msg().map(|m| m.id.as_str()), Some("150"));
+        assert_eq!(a.focus, Focus::Messages);
+        // History stays contiguous: everything from 150 to the newest is loaded.
+        let ids: Vec<i64> = a.open_messages().iter().map(|m| m.id.parse().unwrap()).collect();
+        assert!(ids.windows(2).all(|w| w[1] == w[0] + 1), "{ids:?}");
+        // The query comes back for this chat, from the chat menu too.
+        a.run_action(Action::FindInChat("Ua".into()));
+        let Some(Modal::Find(f)) = &a.modal else {
+            panic!("search")
+        };
+        assert_eq!(f.query.as_str(), "SECRET");
+        while matches!(&a.modal, Some(Modal::Find(f)) if f.busy) {
+            let f = found(&mut rx).await;
+            a.on_event(AppEvent::Found(f));
+        }
+        assert!(matches!(&a.modal, Some(Modal::Find(f)) if f.hits.len() == 2));
+        // Esc closes; the chat menu lists it.
+        key(&mut a, KeyCode::Esc);
+        assert!(a.modal.is_none());
+        a.chat_menu("Ua");
+        let Some(Modal::Menu(m)) = &a.modal else {
+            panic!("chat menu")
+        };
+        assert!(m.items.iter().any(|(l, _)| l.contains("Search in chat")));
+    }
+}

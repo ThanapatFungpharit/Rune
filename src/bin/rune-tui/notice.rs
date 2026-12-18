@@ -1,6 +1,8 @@
 //! Notifications: what they say (pure, tested) and how they are shown
 //! (terminal bell, `notify-send` with the sender's picture as the icon,
 //! `osascript`, a PowerShell toast on Windows, else the terminal's OSC 777).
+//! `App::maybe_notify` and `App::notify_later` decide when: per the settings,
+//! never for muted chats or old events replayed after a restart.
 //!
 //! Wording rules, the same for every event:
 //! - a 1:1 chat is titled with the sender, a group with the group, and the
@@ -442,6 +444,135 @@ pub struct Pending {
 /// Makes a notice from the names known when it is shown.
 pub type Build = Box<dyn FnOnce(&HashMap<String, String>) -> Option<Notice> + Send>;
 
+/// Events older than this when they arrive (replayed after a restart) do
+/// not notify.
+const NOTIFY_MAX_AGE_MS: i64 = 120_000;
+
+impl App {
+    /// Desktop notification / bell for an incoming message, per the settings.
+    pub fn maybe_notify(&self, chat: &str, m: &Message, e2ee_error: Option<&str>) {
+        let p = &self.prefs;
+        if p.notify == NotifyMode::Off || m.from == self.me {
+            return;
+        }
+        // Replayed history after a restart is not news.
+        if m.created_time.is_some_and(|t| now_ms() - t > NOTIFY_MAX_AGE_MS) {
+            return;
+        }
+        let group = MidType::of(chat) != MidType::User;
+        if group && !p.notify_groups {
+            return;
+        }
+        if self.is_muted(chat) {
+            return;
+        }
+        if self.open.as_deref() == Some(chat) && self.focused && !p.notify_focused {
+            return;
+        }
+        let Some(gist) = notice::gist(m, e2ee_error) else {
+            return;
+        };
+        let (preview, is_call) = (p.notify_preview, m.content_type == ct::CALL);
+        let (sender, chat_mid) = (m.from.clone(), chat.to_owned());
+        let mut mids = vec![sender.clone()];
+        if group {
+            mids.push(chat_mid.clone());
+        }
+        // The sender's picture, else (in a group) the group's.
+        self.notify_later(&mids, mids.clone(), Some(chat_mid.clone()), move |names| {
+            let about = notice::About {
+                sender: names.get(&sender).map(String::as_str),
+                group: group.then(|| names.get(&chat_mid).map(String::as_str)),
+            };
+            Some(notice::message_notice(&about, &gist, preview, is_call))
+        });
+    }
+
+    /// The chat (or 1:1 contact) has LINE's notifications off.
+    pub fn is_muted(&self, mid: &str) -> bool {
+        self.chats.iter().any(|c| c.mid == mid && c.muted)
+    }
+
+    /// Show the notice `build` makes from the names of `mids` once the
+    /// unknown ones are looked up (the app learns them too), with the first
+    /// picture of `icon_from` as its icon. A lookup that finds `mute_key`
+    /// muted cancels it.
+    pub fn notify_later(
+        &self,
+        mids: &[String],
+        icon_from: Vec<String>,
+        mute_key: Option<String>,
+        build: impl FnOnce(&HashMap<String, String>) -> Option<notice::Notice> + Send + 'static,
+    ) {
+        self.notify_later_as(self.prefs.notify, mids, icon_from, mute_key, build);
+    }
+
+    /// [`App::notify_later`] in the given mode rather than the settings'.
+    pub fn notify_later_as(
+        &self,
+        mode: NotifyMode,
+        mids: &[String],
+        icon_from: Vec<String>,
+        mute_key: Option<String>,
+        build: impl FnOnce(&HashMap<String, String>) -> Option<notice::Notice> + Send + 'static,
+    ) {
+        let mut names = HashMap::new();
+        let mut lookup = Vec::new();
+        for mid in mids {
+            match self.names.get(mid).filter(|n| !n.trim().is_empty()) {
+                Some(n) => drop(names.insert(mid.clone(), n.clone())),
+                // A group we left stays nameless: not asked again.
+                None if resolvable(mid) && !self.looked_up.contains(mid) => lookup.push(mid.clone()),
+                None => {}
+            }
+        }
+        let pictures = icon_from
+            .iter()
+            .filter_map(|mid| Some((mid.clone(), self.picture_paths.get(mid)?.clone())))
+            .collect();
+        notice::spawn(
+            self.client.clone(),
+            self.tx.clone(),
+            self.store.clone(),
+            notice::Pending {
+                mode,
+                lookup,
+                pictures,
+                icon_from,
+                mute_key,
+                build: Box::new(build),
+                names,
+            },
+        );
+    }
+
+    /// Notify about a ringing call (op 50). Unlike messages it ignores focus:
+    /// the call has to be answered on the phone, now.
+    pub fn notify_ringing(&self, op: &Operation) {
+        if self.prefs.notify == NotifyMode::Off || op.r#type != op_type::NOTIFIED_RECEIVED_CALL {
+            return;
+        }
+        // Replayed after a restart: the ringing is long over.
+        if op
+            .created_time()
+            .is_some_and(|t| now_ms() - t > NOTIFY_MAX_AGE_MS)
+        {
+            return;
+        }
+        let params = [&op.param1, &op.param2];
+        if params.into_iter().flatten().any(|mid| self.is_muted(mid)) {
+            return;
+        }
+        let caller = Self::caller_of(op);
+        let mids: Vec<String> = caller.iter().cloned().collect();
+        self.notify_later(&mids, mids.clone(), caller.clone(), move |names| {
+            Some(notice::ringing_notice(
+                caller.as_ref().and_then(|c| names.get(c)).map(String::as_str),
+            ))
+        });
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     /// What tests would have shown (nothing is delivered from tests).
@@ -716,5 +847,89 @@ mod tests {
         let body = &env["RUNE_NOTICE_BODY"];
         assert!(body.starts_with("line one\n'; Remove-Item"), "{body:?}");
         assert!(!body.chars().any(|c| c.is_control() && c != '\n'), "{body:?}");
+    }
+}
+
+#[cfg(test)]
+mod app_tests {
+    use super::*;
+    use crate::test_support::*;
+
+    /// The notices `f` would show (tests deliver none).
+    fn notices(f: impl FnOnce()) -> Vec<(String, String)> {
+        notice::SHOWN.with(|s| s.borrow_mut().clear());
+        f();
+        notice::SHOWN.with(|s| s.borrow_mut().drain(..).map(|n| (n.title, n.body)).collect())
+    }
+
+    #[test]
+    fn notifications_name_the_sender_and_the_chat() {
+        let mut a = app();
+        a.prefs.notify = NotifyMode::Desktop;
+        a.names.insert("Ua".into(), "Alice".into());
+        a.names.insert("Cg".into(), "Climbing".into());
+        let receive = |a: &mut App, m: Message| {
+            a.on_operation(op(serde_json::json!({"revision": 1, "type": 26, "message": m})))
+        };
+        let shown = notices(|| receive(&mut a, sent("10", "Ua", "Ume", "hi")));
+        assert_eq!(shown, [("Alice".into(), "hi".into())]);
+        let shown = notices(|| receive(&mut a, sent("11", "Ua", "Cg", "hi all")));
+        assert_eq!(shown, [("Climbing".into(), "Alice: hi all".into())]);
+        // An unknown sender is a word, not a mid.
+        let shown = notices(|| receive(&mut a, sent("12", "Uzz", "Cg", "yo")));
+        assert_eq!(shown, [("Climbing".into(), "Someone: yo".into())]);
+
+        a.prefs.notify_preview = false;
+        let shown = notices(|| receive(&mut a, sent("13", "Ua", "Ume", "secret")));
+        assert_eq!(shown, [("Alice".into(), "New message".into())]);
+
+        // Muted chats, replayed history and our own messages stay quiet.
+        a.chats.iter_mut().find(|c| c.mid == "Ua").unwrap().muted = true;
+        assert!(notices(|| receive(&mut a, sent("14", "Ua", "Ume", "x"))).is_empty());
+        let mut old = sent("15", "Ub", "Ume", "x");
+        old.created_time = Some(now_ms() - NOTIFY_MAX_AGE_MS - 1);
+        assert!(notices(|| receive(&mut a, old)).is_empty());
+        assert!(notices(|| receive(&mut a, sent("16", "Ume", "Ub", "x"))).is_empty());
+    }
+
+    /// Regression: a message the stream delivers again (a replay, a full
+    /// sync) was notified again, though it was stored and shown only once.
+    #[test]
+    fn a_message_delivered_twice_notifies_once() {
+        let mut a = app();
+        a.prefs.notify = NotifyMode::Desktop;
+        a.names.insert("Ua".into(), "Alice".into());
+        let m = sent("20", "Ua", "Ume", "hi");
+        let receive = |a: &mut App, rev: i64| {
+            a.on_operation(op(
+                serde_json::json!({"revision": rev, "type": 26, "message": m.clone()}),
+            ))
+        };
+        assert_eq!(notices(|| receive(&mut a, 1)).len(), 1);
+        assert!(
+            notices(|| receive(&mut a, 2)).is_empty(),
+            "already stored: not news"
+        );
+        // Also in a chat whose messages are loaded.
+        a.open_chat("Ua".into());
+        let again = notices(|| receive(&mut a, 3));
+        assert!(again.is_empty(), "{again:?}");
+    }
+
+    #[test]
+    fn invitations_notify_with_the_group_name() {
+        let mut a = app();
+        a.prefs.notify = NotifyMode::Desktop;
+        let chat: Chat = serde_json::from_value(serde_json::json!({
+            "chatMid": "Cinv", "chatName": "Party", "createdTime": "5"
+        }))
+        .unwrap();
+        let shown = notices(|| a.on_event(AppEvent::Invitations(vec![chat.clone()], false)));
+        assert_eq!(
+            shown,
+            [("Party".into(), "You're invited to join this group".into())]
+        );
+        // Known already: no second notification.
+        assert!(notices(|| a.on_event(AppEvent::Invitations(vec![chat], false))).is_empty());
     }
 }

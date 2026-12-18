@@ -799,3 +799,46 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
+
+#[cfg(test)]
+mod app_tests {
+    use super::*;
+    use crate::test_support::*;
+
+    #[test]
+    fn file_filter_edits_at_the_cursor_and_backspace_leaves_the_folder_when_empty() {
+        let dir = std::env::temp_dir().join(format!("rune-filter-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        for f in ["photo.png", "notes.txt"] {
+            std::fs::write(dir.join("sub").join(f), b"1").unwrap();
+        }
+        let mut a = app();
+        a.modal = Some(Modal::Attach(attach::Attach::new(dir.join("sub"))));
+        let at = |a: &App| match &a.modal {
+            Some(Modal::Attach(at)) => (at.filter.as_str().to_owned(), at.visible().len(), at.dir.clone()),
+            _ => panic!("the browser closed"),
+        };
+        type_text(&mut a, "pg");
+        assert_eq!(a.key_context(), keymap::Ctx::AttachFilter);
+        assert_eq!(at(&a).1, 0);
+        // ← moves the cursor (not to the parent folder) while a filter is typed.
+        key(&mut a, KeyCode::Left);
+        type_text(&mut a, "n");
+        assert_eq!(at(&a), ("png".into(), 1, dir.join("sub")));
+        key(&mut a, KeyCode::Home);
+        type_text(&mut a, ".");
+        assert_eq!(at(&a).0, ".png", "`.` is text inside a filter");
+        key(&mut a, KeyCode::Delete);
+        key(&mut a, KeyCode::End);
+        for _ in 0..3 {
+            key(&mut a, KeyCode::Backspace);
+        }
+        assert_eq!(at(&a), (String::new(), 2, dir.join("sub")));
+        assert_eq!(a.key_context(), keymap::Ctx::AttachBrowse);
+        // Empty filter: Backspace is the parent folder again.
+        key(&mut a, KeyCode::Backspace);
+        assert_eq!(at(&a).2, dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

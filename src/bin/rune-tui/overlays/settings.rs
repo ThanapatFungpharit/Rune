@@ -852,3 +852,100 @@ mod tests {
         assert_eq!(Tab::Shortcuts.step(true), Tab::Account);
     }
 }
+
+#[cfg(test)]
+mod app_tests {
+    use super::*;
+    use crate::test_support::*;
+
+    #[tokio::test]
+    async fn ctrl_s_opens_settings_from_every_main_view() {
+        for focus in [Focus::Chats, Focus::Input, Focus::Messages] {
+            let mut a = app();
+            a.open = Some("Ua".into());
+            a.focus = focus;
+            a.sel = Some(0);
+            key_with_modifiers(&mut a, KeyCode::Char('s'), KeyModifiers::CONTROL);
+            assert!(matches!(a.modal, Some(Modal::Settings(_))), "{focus:?}");
+        }
+        // One key for it: `S` is just a letter.
+        let mut a = app();
+        a.list.select(Some(0));
+        key(&mut a, KeyCode::Char('S'));
+        assert!(a.modal.is_none());
+    }
+
+    #[tokio::test]
+    async fn settings_j_and_k_move_between_rows() {
+        let mut a = app();
+        a.open_settings_at(settings::Tab::Notifications);
+        let Some(Modal::Settings(page)) = &a.modal else {
+            panic!("settings dialog")
+        };
+        let first = page.sel;
+        key(&mut a, KeyCode::Char('j'));
+        let Some(Modal::Settings(page)) = &a.modal else {
+            panic!("settings dialog remains open")
+        };
+        assert_ne!(page.sel, first);
+        key(&mut a, KeyCode::Char('k'));
+        let Some(Modal::Settings(page)) = &a.modal else {
+            panic!("settings dialog remains open")
+        };
+        assert_eq!(page.sel, first);
+    }
+
+    #[tokio::test]
+    async fn screens_opened_from_settings_come_back_to_it() {
+        let mut a = app();
+        // Settings › Chats › Pin lists: Esc, and choosing a list, return to Settings.
+        a.open_settings_at(settings::Tab::Chats);
+        let rows = a.settings_rows_for_test(settings::Tab::Chats);
+        let Some(Modal::Settings(s)) = &mut a.modal else {
+            panic!("settings")
+        };
+        s.sel = rows.iter().position(|r| r.starts_with("Pin lists")).unwrap();
+        key(&mut a, KeyCode::Enter);
+        assert!(matches!(&a.modal, Some(Modal::Menu(_))));
+        key(&mut a, KeyCode::Esc);
+        assert!(matches!(&a.modal, Some(Modal::Settings(s)) if s.tab == settings::Tab::Chats));
+        key(&mut a, KeyCode::Enter);
+        key(&mut a, KeyCode::Enter); // the active list again
+        assert!(matches!(&a.modal, Some(Modal::Settings(s)) if s.tab == settings::Tab::Chats));
+
+        // Settings › Account › Display name: Esc returns to the Account tab.
+        a.open_settings_at(settings::Tab::Account);
+        key(&mut a, KeyCode::Enter);
+        assert!(matches!(&a.modal, Some(Modal::Form(_))));
+        key(&mut a, KeyCode::Esc);
+        assert!(matches!(&a.modal, Some(Modal::Settings(s)) if s.tab == settings::Tab::Account));
+
+        // Settings › Storage › Clear local data…: cancelling returns too.
+        a.open_settings_at(settings::Tab::Storage);
+        key(&mut a, KeyCode::End);
+        key(&mut a, KeyCode::Enter);
+        assert!(matches!(&a.modal, Some(Modal::Confirm(_))));
+        key(&mut a, KeyCode::Char('n'));
+        assert!(matches!(&a.modal, Some(Modal::Settings(s)) if s.tab == settings::Tab::Storage));
+
+        // Closing Settings itself closes it, and nothing comes back later.
+        key(&mut a, KeyCode::Esc);
+        assert!(a.modal.is_none());
+        a.list.select(Some(0));
+        key(&mut a, KeyCode::Char('m'));
+        key(&mut a, KeyCode::Esc);
+        assert!(a.modal.is_none());
+
+        // The profile page is not an overlay: Settings goes away for it.
+        a.open_settings_at(settings::Tab::Account);
+        let rows = a.settings_rows_for_test(settings::Tab::Account);
+        let Some(Modal::Settings(s)) = &mut a.modal else {
+            panic!("settings")
+        };
+        s.sel = rows.iter().position(|r| r.starts_with("Profile page")).unwrap();
+        key(&mut a, KeyCode::Enter);
+        assert!(a.modal.is_none() && a.profile == ["Ume"]);
+        key(&mut a, KeyCode::Esc);
+        assert!(a.modal.is_none() && a.profile.is_empty());
+    }
+}

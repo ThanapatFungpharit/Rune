@@ -726,7 +726,7 @@ RUNE_SESSION=session.json \
 | `src/ops.rs`          | typed operations (`Operation::event()`)                                   |
 | `src/timeline.rs`, `src/album.rs` | profile covers, group album posts and photos                  |
 | `src/exif.rs`         | lossless metadata scrubbing for images sent as originals                  |
-| `src/bin/rune-tui/`   | terminal chat app (feature `tui`): `main.rs`, `graphics/`, `overlays/`    |
+| `src/bin/rune-tui/`   | terminal chat app (feature `tui`): `main.rs` and area modules, `graphics/`, `overlays/` |
 | `docs/PROTOCOL.md`    | protocol findings and what is verified                                    |
 
 ## Why is it called a `rune`?

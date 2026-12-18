@@ -1,0 +1,41 @@
+# Dependabot version updates: one weekly look at each Cargo lockfile (rune and the
+# two crates that have their own: plugin-sdk and the sample plugin) and at the
+# workflows' actions. Security updates (a PR as soon as an advisory names a crate
+# in a lockfile) are a repository setting, not part of this file.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directories:
+      - "/"
+      - "/plugin-sdk"
+      - "/plugins/snippets"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      # Compatible updates in one PR per lockfile; a major version gets its own.
+      cargo:
+        update-types: [minor, patch]
+    ignore:
+      # rune builds crossterm from vendor/crossterm ([patch.crates-io] in Cargo.toml),
+      # 0.29.0 plus one parser patch: a new crossterm means re-applying that patch by
+      # hand (vendor/crossterm/RUNE-PATCH.md).
+      - dependency-name: crossterm
+    commit-message:
+      prefix: cargo
+
+  - package-ecosystem: github-actions
+    # Covers every workflow in .github/workflows. The actions are pinned to full
+    # commit SHAs with the version in a comment; Dependabot moves both together.
+    directory: "/"
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+    ignore:
+      # Pinned to the head of its `stable` branch, which has no version tags to follow:
+      # update that SHA by hand.
+      - dependency-name: dtolnay/rust-toolchain
+    commit-message:
+      prefix: actions

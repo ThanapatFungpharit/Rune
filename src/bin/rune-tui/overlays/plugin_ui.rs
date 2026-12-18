@@ -1480,3 +1480,481 @@ pub fn lone_modifiers_note() -> Vec<String> {
     }
     note
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::*;
+
+    #[tokio::test]
+    async fn without_plugins_nothing_changes() {
+        let mut a = app();
+        assert!(a.plugins.entries.is_empty());
+        a.open_chat("Ua".into());
+        a.focus = Focus::Input;
+        submit(&mut a, "/snip");
+        assert!(a.status.contains("unknown command /snip"), "{}", a.status);
+        a.input.take();
+        key_with_modifiers(&mut a, KeyCode::Char('s'), KeyModifiers::ALT);
+        assert!(a.modal.is_none());
+        open_plugins(&mut a);
+        assert!(screen(&mut a).contains("No plugins installed"));
+    }
+
+    /// Ctrl-x › Plugins, by name.
+    fn open_plugins(a: &mut App) {
+        key_with_modifiers(a, KeyCode::Char('x'), KeyModifiers::CONTROL);
+        let Some(Modal::Menu(m)) = &mut a.modal else {
+            panic!("main menu")
+        };
+        m.sel = m.items.iter().position(|(l, _)| l.contains("Plugins")).unwrap();
+        key(a, KeyCode::Enter);
+        assert!(matches!(&a.modal, Some(Modal::Settings(_))), "Settings › Plugins");
+    }
+
+    #[tokio::test]
+    async fn the_sample_plugin_works_through_the_ui() {
+        let dir = plugins::tests::TempDir::new("app");
+        plugins::tests::snippets(&dir.0);
+        let mut a = plugin_app(&dir.0);
+        enable_now(&mut a, "snippets");
+        a.open_chat("Ua".into());
+        a.focus = Focus::Input;
+
+        // A command opens the plugin's form; submitting it opens its view.
+        submit(&mut a, "/snip add hi");
+        assert!(a.modal.is_none(), "the plugin answers a moment later");
+        settle_plugins(&mut a);
+        assert!(matches!(&a.modal, Some(Modal::Form(f)) if f.fields[0].value.as_str() == "hi"));
+        key(&mut a, KeyCode::Enter);
+        type_text(&mut a, "Hello there");
+        key(&mut a, KeyCode::Enter);
+        settle_plugins(&mut a);
+        assert!(matches!(&a.modal, Some(Modal::PluginView(_))));
+        let s = screen(&mut a);
+        assert!(s.contains("Snippets (1)") && s.contains("Hello there"), "{s}");
+        assert!(
+            s.contains("Enter insert"),
+            "the view's keys are on its frame: {s}"
+        );
+
+        // Enter in the view types the snippet into the message line.
+        key(&mut a, KeyCode::Enter);
+        settle_plugins(&mut a);
+        assert!(a.modal.is_none());
+        assert_eq!(a.input.as_str(), "Hello there");
+        a.input.take();
+
+        // Its key opens the view while typing; `?` lists the view's keys.
+        key_with_modifiers(&mut a, KeyCode::Char('s'), KeyModifiers::ALT);
+        settle_plugins(&mut a);
+        assert!(matches!(&a.modal, Some(Modal::PluginView(_))));
+        key(&mut a, KeyCode::Char('?'));
+        assert!(screen(&mut a).contains("insert"));
+        key(&mut a, KeyCode::Esc);
+        assert!(matches!(&a.modal, Some(Modal::PluginView(_))));
+        key(&mut a, KeyCode::Esc);
+        assert!(a.modal.is_none());
+
+        // The message line's help lists the plugin's command and key.
+        let help = a.help_lines(keymap::Ctx::Compose, None);
+        assert!(
+            help.iter()
+                .any(|(k, h)| k.starts_with("/snip") && h.contains("(Snippets)")),
+            "{help:?}"
+        );
+        assert!(help.iter().any(|(k, _)| k == "Alt-s"), "{help:?}");
+        assert!(
+            a.help_lines(keymap::Ctx::Menu, None)
+                .iter()
+                .all(|(k, _)| k != "Alt-s")
+        );
+
+        // Settings › Plugins lists it on; its page says what it may do and
+        // has its settings; Esc goes back to the list, then closes.
+        open_plugins(&mut a);
+        assert!(screen(&mut a).contains("Snippets"));
+        key(&mut a, KeyCode::Enter);
+        let page = screen(&mut a);
+        assert!(
+            page.contains("type into your message line") && page.contains("Preview length"),
+            "{page}"
+        );
+        key(&mut a, KeyCode::Esc);
+        assert!(matches!(&a.modal, Some(Modal::Settings(s)) if s.tab == settings::Tab::Plugins));
+        key(&mut a, KeyCode::Esc);
+        assert!(a.modal.is_none());
+
+        // Off: its command and key are gone, the rest of the app is not.
+        a.plugins.disable("snippets");
+        submit(&mut a, "/snip hi");
+        assert!(a.status.contains("which is off"), "{}", a.status);
+        a.input.take();
+        submit(&mut a, "/plugins");
+        assert!(
+            a.status.contains("unknown command /plugins") && a.modal.is_none(),
+            "{}",
+            a.status
+        );
+    }
+
+    #[tokio::test]
+    async fn enabling_from_the_manager_asks_first() {
+        let dir = plugins::tests::TempDir::new("enable");
+        plugins::tests::snippets(&dir.0);
+        let mut a = plugin_app(&dir.0);
+        a.open_plugin_page("snippets".into());
+        // The first row to act on is "Enabled".
+        key(&mut a, KeyCode::Enter);
+        let Some(Modal::Confirm(c)) = &a.modal else {
+            panic!("expected a confirmation")
+        };
+        assert!(
+            c.text.contains("type into your message line") && c.text.contains("trust"),
+            "{}",
+            c.text
+        );
+        key(&mut a, KeyCode::Char('y'));
+        assert_eq!(a.plugins.get("snippets").unwrap().state, plugins::State::Loading);
+        assert!(matches!(a.modal, Some(Modal::Plugins(_))));
+    }
+
+    #[tokio::test]
+    async fn a_crashing_plugin_is_stopped_and_the_app_goes_on() {
+        let dir = plugins::tests::TempDir::new("crash");
+        let wasm = plugins::tests::wat_plugin(plugins::tests::QUIET, 1, "unreachable");
+        plugins::tests::install(
+            &dir.0,
+            "crashy",
+            r#","commands":[{"name":"go","help":"x"}]"#,
+            &wasm,
+        );
+        let mut a = plugin_app(&dir.0);
+        enable_now(&mut a, "crashy");
+        a.open_chat("Ua".into());
+        a.focus = Focus::Input;
+        submit(&mut a, "/go");
+        settle_plugins(&mut a);
+        assert!(a.status.contains("plugin crashy stopped"), "{}", a.status);
+        assert!(matches!(
+            a.plugins.get("crashy").unwrap().state,
+            plugins::State::Failed(_)
+        ));
+        open_plugins(&mut a);
+        assert!(screen(&mut a).contains("⚠ failed"), "{}", screen(&mut a));
+        key(&mut a, KeyCode::Esc);
+        type_text(&mut a, "still typing");
+        assert_eq!(a.input.as_str(), "still typing");
+    }
+
+    #[tokio::test]
+    async fn a_late_plugin_form_never_replaces_a_screen_opened_meanwhile() {
+        let dir = plugins::tests::TempDir::new("late-form");
+        plugins::tests::snippets(&dir.0);
+        let mut a = plugin_app(&dir.0);
+        enable_now(&mut a, "snippets");
+        a.open_chat("Ua".into());
+        a.focus = Focus::Input;
+        submit(&mut a, "/snip add hi");
+        // Settings opened before the plugin's form arrived: they stay.
+        open_plugins(&mut a);
+        settle_plugins(&mut a);
+        assert!(matches!(&a.modal, Some(Modal::Settings(_))));
+        assert!(a.status.contains("wanted to show a form"), "{}", a.status);
+        // With nothing open, the form shows.
+        key(&mut a, KeyCode::Esc);
+        assert!(a.modal.is_none());
+        submit(&mut a, "/snip add hi");
+        settle_plugins(&mut a);
+        assert!(matches!(&a.modal, Some(Modal::Form(_))));
+    }
+
+    #[tokio::test]
+    async fn plugin_replies_reach_the_app_through_its_event_channel() {
+        let dir = plugins::tests::TempDir::new("wake");
+        plugins::tests::snippets(&dir.0);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut a = plugin_app(&dir.0);
+        a.tx = tx;
+        a.listen_to_plugins();
+        enable_now(&mut a, "snippets");
+        a.open_chat("Ua".into());
+        a.focus = Focus::Input;
+        while rx.try_recv().is_ok() {} // whatever starting it sent
+        submit(&mut a, "/snip add hi");
+        // Each reply wakes the app once, and the reply to opening the chat
+        // can still be on its way (slow threads, as on Windows CI): handle
+        // wakes until the command's form has come through them.
+        let form_shown = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Some(AppEvent::PluginReplies) = rx.recv().await {
+                    a.on_event(AppEvent::PluginReplies);
+                    if matches!(&a.modal, Some(Modal::Form(_))) {
+                        break;
+                    }
+                }
+            }
+        })
+        .await;
+        assert!(
+            form_shown.is_ok(),
+            "the plugin's form reaches the app through its event channel"
+        );
+    }
+
+    /// Select the row of the open plugin page whose label has `label`.
+    fn select_page_row(a: &mut App, id: &str, label: &str) {
+        let i = a
+            .plugin_row_for_test(id, label)
+            .unwrap_or_else(|| panic!("no {label:?} on the page:\n{}", screen(a)));
+        let Some(Modal::Plugins(m)) = &mut a.modal else {
+            panic!("a plugin page")
+        };
+        m.select(i);
+    }
+
+    #[tokio::test]
+    async fn plugins_install_update_and_uninstall_from_git_through_settings() {
+        use plugins::install;
+        use plugins::tests::{commit, have_git, manifest, repo_with, says};
+        if !have_git() {
+            return;
+        }
+        let work = plugins::tests::TempDir::new("app-git-src");
+        let dir = plugins::tests::TempDir::new("app-git");
+        let repo = repo_with(
+            &work.0,
+            &[
+                ("plugin.json", &manifest("gitty", "1.0")),
+                ("plugin.wasm", &says("v1")),
+            ],
+        );
+        let mut a = plugin_app(&dir.0);
+        open_plugins(&mut a);
+        let rows = a.settings_rows_for_test(settings::Tab::Plugins);
+        let at = rows
+            .iter()
+            .position(|r| r.contains("Install from a Git repository"))
+            .unwrap();
+        if let Some(Modal::Settings(s)) = &mut a.modal {
+            s.sel = at;
+        }
+        key(&mut a, KeyCode::Enter);
+        assert!(matches!(&a.modal, Some(Modal::Form(f)) if f.kind == modal::FormKind::PluginInstall));
+
+        // Addresses are checked in the form.
+        type_text(&mut a, "http://example.com/r");
+        for _ in 0..3 {
+            key(&mut a, KeyCode::Enter);
+        }
+        let Some(Modal::Form(f)) = &a.modal else {
+            panic!("the form stays open")
+        };
+        assert!(
+            f.error.as_deref().is_some_and(|e| e.contains("unencrypted")),
+            "{:?}",
+            f.error
+        );
+        key(&mut a, KeyCode::Esc);
+        assert!(matches!(&a.modal, Some(Modal::Settings(s)) if s.tab == settings::Tab::Plugins));
+
+        // One install at a time.
+        a.install_plugin(install::Request::new("/nonexistent/rune-test-repo", "", "").unwrap());
+        assert!(
+            a.status.starts_with("installing from /nonexistent"),
+            "{}",
+            a.status
+        );
+        assert!(screen(&mut a).contains("installing…"));
+        a.install_plugin(install::Request::new(&repo.display().to_string(), "", "").unwrap());
+        assert_eq!(a.status, "wait: installing…");
+        a.on_plugin_install(plugin_ui::InstallEvent::Installed(Err(
+            "could not clone: nope".into()
+        )));
+        assert_eq!(a.status, "install failed: could not clone: nope");
+
+        // A finished install (run here instead of on a blocking task): listed,
+        // selected, off.
+        let req = install::Request::new(&repo.display().to_string(), "", "").unwrap();
+        let o = install::install(&dir.0, &req, a.plugins.limits(), &|_| {}).unwrap();
+        a.on_plugin_install(plugin_ui::InstallEvent::Installed(Ok(o)));
+        assert!(a.status.starts_with("installed gitty 1.0"), "{}", a.status);
+        assert_eq!(a.plugins.get("gitty").unwrap().state, plugins::State::Disabled);
+        key(&mut a, KeyCode::Enter);
+        let page = screen(&mut a);
+        assert!(
+            page.contains("Source") && page.contains("Check for a new version") && page.contains("Uninstall"),
+            "{page}"
+        );
+
+        // An update while it runs waits for approval on its page.
+        enable_now(&mut a, "gitty");
+        commit(
+            &repo,
+            &[
+                ("plugin.json", &manifest("gitty", "1.1")),
+                ("plugin.wasm", &says("v2")),
+            ],
+            "v2",
+        );
+        let o = install::update(&dir.0, "gitty", None, a.plugins.limits(), &|_| {}).unwrap();
+        a.on_plugin_install(plugin_ui::InstallEvent::Updated("gitty".into(), Ok(o)));
+        assert!(
+            a.status
+                .contains("updated gitty 1.0 → 1.1; approve the new version"),
+            "{}",
+            a.status
+        );
+        assert!(screen(&mut a).contains("Version 1.1 is on disk"));
+        select_page_row(&mut a, "gitty", "Load the new version");
+        key(&mut a, KeyCode::Enter);
+        let Some(Modal::Confirm(c)) = &a.modal else {
+            panic!("loading a changed module asks first")
+        };
+        assert!(c.text.contains("Load gitty 1.1"), "{}", c.text);
+        key(&mut a, KeyCode::Char('y'));
+        assert!(
+            a.status.starts_with("loading the new version of gitty"),
+            "{}",
+            a.status
+        );
+
+        // Turning on automatic loading asks first too.
+        select_page_row(&mut a, "gitty", "Load changed versions");
+        key(&mut a, KeyCode::Enter);
+        assert!(matches!(&a.modal, Some(Modal::Confirm(c)) if c.text.contains("without asking")));
+        key(&mut a, KeyCode::Char('y'));
+        assert!(a.plugins.autoload("gitty"));
+
+        // Uninstall: asked, files gone, back to the list.
+        select_page_row(&mut a, "gitty", "Uninstall");
+        key(&mut a, KeyCode::Enter);
+        assert!(matches!(&a.modal, Some(Modal::Confirm(c)) if c.text.contains("Uninstall gitty")));
+        key(&mut a, KeyCode::Char('y'));
+        assert!(!dir.0.join("gitty").exists());
+        assert!(a.status.starts_with("uninstalled gitty"), "{}", a.status);
+    }
+
+    #[tokio::test]
+    async fn plugin_versions_are_chosen_pinned_and_checked_from_settings() {
+        use plugins::install;
+        use plugins::tests::{have_git, installed_version, released};
+        use plugins::versions::Track;
+        if !have_git() {
+            return;
+        }
+        let work = plugins::tests::TempDir::new("app-ver-src");
+        let dir = plugins::tests::TempDir::new("app-ver");
+        let repo = released(&work.0);
+        let mut a = plugin_app(&dir.0);
+        let req = install::Request::new(&repo.display().to_string(), "^1", "").unwrap();
+        let o = install::install(&dir.0, &req, a.plugins.limits(), &|_| {}).unwrap();
+        a.on_plugin_install(plugin_ui::InstallEvent::Installed(Ok(o)));
+        a.open_plugin_page("rel".into());
+        let page = screen(&mut a);
+        assert!(
+            page.contains("newest ^1 release") && page.contains("v1.1.0"),
+            "{page}"
+        );
+
+        // Updates: the version menu (looked up, here synchronously).
+        select_page_row(&mut a, "rel", "Updates");
+        let v = install::versions(&dir.0, "rel").unwrap();
+        a.on_plugin_install(plugin_ui::InstallEvent::Versions("rel".into(), Ok(v)));
+        let Some(Modal::Menu(m)) = &a.modal else {
+            panic!("the version menu over its page")
+        };
+        let labels: Vec<&str> = m.items.iter().map(|(l, _)| l.as_str()).collect();
+        assert!(labels[0].starts_with("Newest release\tnow v2.0.0"), "{labels:?}");
+        assert!(
+            labels[1].starts_with("Newest compatible (^1) release  ✓"),
+            "{labels:?}"
+        );
+        assert!(
+            labels.iter().any(|l| l.starts_with("Newest commit on main")),
+            "{labels:?}"
+        );
+        assert!(
+            labels.iter().any(|l| l.starts_with("Pin to v1.1.0\tinstalled")),
+            "{labels:?}"
+        );
+        assert!(
+            labels.iter().any(|l| l.starts_with("Pin to v1.0.0\tolder")),
+            "{labels:?}"
+        );
+        assert!(
+            labels
+                .iter()
+                .any(|l| l.starts_with("Pin to v2.0.0-beta\tpre-release")),
+            "{labels:?}"
+        );
+        // Pinning the installed version: right away, no network.
+        choose(&mut a, "Pin to the installed version");
+        assert!(a.status.contains("rel is pinned to v1.1.0"), "{}", a.status);
+        assert!(matches!(&a.modal, Some(Modal::Plugins(_))));
+        assert!(screen(&mut a).contains("pinned to v1.1.0"));
+
+        // A versions answer arriving after the page closed opens nothing.
+        a.modal = None;
+        let v = install::versions(&dir.0, "rel").unwrap();
+        a.on_plugin_install(plugin_ui::InstallEvent::Versions("rel".into(), Ok(v)));
+        assert!(
+            a.modal.is_none() && a.status.contains("choose on its page"),
+            "{}",
+            a.status
+        );
+
+        // Check all: pinned ones report what they leave out.
+        a.open_settings_at(settings::Tab::Plugins);
+        assert!(
+            a.settings_rows_for_test(settings::Tab::Plugins)
+                .iter()
+                .any(|r| r == "Check all for new versions")
+        );
+        let res = install::update(&dir.0, "rel", None, a.plugins.limits(), &|_| {});
+        a.on_plugin_install(plugin_ui::InstallEvent::CheckedAll(vec![("rel".into(), res)]));
+        assert_eq!(a.status, "1 up to date · available but not followed: rel v2.0.0");
+        a.open_plugin_page("rel".into());
+        assert!(screen(&mut a).contains("v2.0.0 is available"));
+
+        // Switching to an older version installs it (its module then waits
+        // for approval like any changed module).
+        let res = install::update(
+            &dir.0,
+            "rel",
+            Some(Track::Pinned("v1.0.0".into())),
+            a.plugins.limits(),
+            &|_| {},
+        );
+        a.on_plugin_install(plugin_ui::InstallEvent::Updated("rel".into(), res));
+        assert!(a.status.starts_with("switched rel 1.1.0 → 1.0.0"), "{}", a.status);
+        assert_eq!(installed_version(&dir.0, "rel"), "1.0.0");
+    }
+
+    #[tokio::test]
+    async fn changed_plugin_files_reload_while_the_app_runs() {
+        let dir = plugins::tests::TempDir::new("app-hot");
+        let d = plugins::tests::install(&dir.0, "hot", "", &plugins::tests::says("v1"));
+        let mut a = plugin_app(&dir.0);
+        enable_now(&mut a, "hot");
+        a.open_plugin_page("hot".into());
+        // Rebuilt: the page offers the new version; removed: back to the list.
+        std::fs::write(d.join("plugin.wasm"), plugins::tests::says("v2")).unwrap();
+        a.handle_event(AppEvent::PluginFiles(vec!["hot".into()]));
+        assert!(a.status.contains("approve the new version"), "{}", a.status);
+        assert!(screen(&mut a).contains("Load the new version"));
+        std::fs::remove_dir_all(&d).unwrap();
+        a.handle_event(AppEvent::PluginFiles(vec!["hot".into()]));
+        assert!(a.status.contains("removed from disk; stopped"), "{}", a.status);
+        assert!(matches!(
+            &a.modal,
+            Some(Modal::Plugins(_)) | Some(Modal::Settings(_))
+        ));
+        // A new one appears in Settings › Plugins.
+        plugins::tests::install(&dir.0, "newbie", "", &plugins::tests::says("hi"));
+        a.handle_event(AppEvent::PluginFiles(vec!["newbie".into()]));
+        assert!(a.status.starts_with("found plugin newbie"), "{}", a.status);
+        a.open_settings_at(settings::Tab::Plugins);
+        assert!(screen(&mut a).contains("newbie"));
+    }
+}
