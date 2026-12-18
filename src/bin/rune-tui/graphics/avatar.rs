@@ -26,7 +26,8 @@ pub fn spawn_avatar(
     mid: String,
     path: String,
 ) {
-    tokio::spawn(async move {
+    let (report, lost) = (tx.clone(), AppEvent::Avatar(mid.clone(), None));
+    guard::spawn(report, lost, async move {
         let img = match cached_picture(&client, &store, &path, PictureSize::Small).await {
             Some((b, _)) => tokio::task::spawn_blocking(move || {
                 image::load_from_memory(&b).ok().map(|i| {

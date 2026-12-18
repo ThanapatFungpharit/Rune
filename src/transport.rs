@@ -17,6 +17,7 @@
 //! and those bytes are both signed and transmitted.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::PoisonError;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -479,16 +480,20 @@ impl Transport {
     }
 
     pub(crate) fn tokens(&self) -> Tokens {
-        self.tokens.read().unwrap().clone()
+        self.tokens.read().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     pub(crate) fn access_token(&self) -> Option<String> {
-        self.tokens.read().unwrap().access_token.clone()
+        self.tokens
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .access_token
+            .clone()
     }
 
     pub(crate) fn update_tokens(&self, f: impl FnOnce(&mut Tokens) -> Result<()>) -> Result<()> {
         let snapshot = {
-            let mut t = self.tokens.write().unwrap();
+            let mut t = self.tokens.write().unwrap_or_else(PoisonError::into_inner);
             f(&mut t)?;
             t.clone()
         };
@@ -585,7 +590,12 @@ impl Transport {
                     let can_refresh = opts.allow_refresh
                         && !refreshed
                         && path != TOKEN_REFRESH_PATH
-                        && self.tokens.read().unwrap().refresh_token.is_some();
+                        && self
+                            .tokens
+                            .read()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .refresh_token
+                            .is_some();
                     if (api.must_refresh_token() || api.status == 401) && can_refresh {
                         refreshed = true;
                         Box::pin(self.refresh_token()).await?;
@@ -681,7 +691,7 @@ impl Transport {
             return Ok(()); // someone else refreshed while we waited
         }
         let (rt, policy) = {
-            let t = self.tokens.read().unwrap();
+            let t = self.tokens.read().unwrap_or_else(PoisonError::into_inner);
             let rt = t
                 .refresh_token
                 .clone()

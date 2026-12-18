@@ -116,6 +116,7 @@ use ratatui_image::picker::ProtocolType;
 mod cli;
 mod clipboard;
 mod graphics;
+mod guard;
 mod input;
 mod keymap;
 mod layout;
@@ -555,6 +556,8 @@ enum AppEvent {
     PluginFiles(Vec<String>),
     /// A Git install or update made progress or ended.
     PluginInstall(plugin_ui::InstallEvent),
+    /// A thread other than this one panicked (see [`guard`]).
+    Panicked,
 }
 
 struct App {
@@ -1739,7 +1742,8 @@ fn rows_away(r: usize, start: usize, height: usize) -> fetchq::Distance {
 /// The picture is shrunk to `cap` pixels (what the largest thumbnail can
 /// show) once QR codes have been looked for at full size.
 fn spawn_thumb(client: Client, tx: mpsc::UnboundedSender<AppEvent>, m: Message, cap: (u32, u32)) {
-    tokio::spawn(async move {
+    let (report, lost) = (tx.clone(), AppEvent::Thumb(m.id.clone(), Err(guard::LOST.into())));
+    guard::spawn(report, lost, async move {
         let bytes = match media_type(&m) {
             ct::STICKER => {
                 let id = m.content_metadata.get("STKID").cloned().unwrap_or_default();
@@ -1781,7 +1785,8 @@ async fn decode(bytes: Vec<u8>) -> Option<image::DynamicImage> {
 /// Fetch the original (and a picture to show for it). If the original of an
 /// old picture/video is gone, fall back to its preview.
 fn spawn_full(client: Client, tx: mpsc::UnboundedSender<AppEvent>, m: Message) {
-    tokio::spawn(async move {
+    let (report, lost) = (tx.clone(), AppEvent::Full(m.id.clone(), Err(guard::LOST.into())));
+    guard::spawn(report, lost, async move {
         let res = async {
             let mut note = None;
             let data = if m.content_type == ct::STICKER {
@@ -2021,7 +2026,11 @@ async fn parse_boxes(client: &Client, boxes: &serde_json::Value) -> Vec<ChatEntr
 /// Fetch the chat list (`getMessageBoxes`): unread counts and newest
 /// messages, then invitations and names.
 fn spawn_chat_list(client: Client, tx: mpsc::UnboundedSender<AppEvent>) {
-    tokio::spawn(async move {
+    let (report, lost) = (
+        tx.clone(),
+        AppEvent::Failed(Job::ChatList, format!("chat list failed: {}", guard::LOST)),
+    );
+    guard::spawn(report, lost, async move {
         let boxes = match client.message_boxes(100).await {
             Ok(v) => v,
             Err(e) => {
@@ -2056,7 +2065,8 @@ fn spawn_more_chats(
     mut after: Option<String>,
     known: HashSet<String>,
 ) {
-    tokio::spawn(async move {
+    let (report, lost) = (tx.clone(), AppEvent::MoreChats(Err(guard::LOST.into())));
+    guard::spawn(report, lost, async move {
         loop {
             let page = match client
                 .message_boxes_page(after.as_deref(), MORE_CHATS_PAGE, false)
@@ -2100,7 +2110,11 @@ fn spawn_contacts(client: Client, tx: mpsc::UnboundedSender<AppEvent>, store: St
     if fresh && !force {
         return;
     }
-    tokio::spawn(async move {
+    let (report, lost) = (
+        tx.clone(),
+        AppEvent::Failed(Job::Contacts, format!("friend list failed: {}", guard::LOST)),
+    );
+    guard::spawn(report, lost, async move {
         let res = async {
             let ids = client.contact_ids().await?;
             client.contacts(&ids).await
@@ -2417,7 +2431,14 @@ const GAP_PAGES: usize = 4;
 /// recent page does not reach, page back to join them up; if that fails,
 /// the stored ones are dropped so the history never has a silent hole.
 fn spawn_history(client: Client, tx: mpsc::UnboundedSender<AppEvent>, store: Store, chat: String) {
-    tokio::spawn(async move {
+    let (report, lost) = (
+        tx.clone(),
+        AppEvent::Failed(
+            Job::History(chat.clone()),
+            format!("history failed: {}", guard::LOST),
+        ),
+    );
+    guard::spawn(report, lost, async move {
         let res = async {
             let mut msgs = client.recent_messages(&chat, 60).await?;
             msgs.reverse();
@@ -2487,7 +2508,8 @@ fn spawn_older(
     delivered: i64,
 ) {
     const PAGE: u32 = 50;
-    tokio::spawn(async move {
+    let (report, lost) = (tx.clone(), AppEvent::Older(chat.clone(), Vec::new(), false));
+    guard::spawn(report, lost, async move {
         match client.previous_messages(&chat, &id, delivered, PAGE).await {
             Ok(mut msgs) => {
                 msgs.reverse();
@@ -2536,7 +2558,14 @@ fn decryption_retryable(e: &rune::Error) -> bool {
 /// decryption error). Keys may have arrived since they were stored; anything
 /// that opens goes back to the store and the screen.
 fn spawn_decrypt(client: Client, tx: mpsc::UnboundedSender<AppEvent>, store: Store, chat: String) {
-    tokio::spawn(async move {
+    let (report, lost) = (
+        tx.clone(),
+        AppEvent::Failed(
+            Job::Decrypt(chat.clone()),
+            format!("decryption retry failed: {}", guard::LOST),
+        ),
+    );
+    guard::spawn(report, lost, async move {
         let c = chat.clone();
         let rows = match store.run(move |s| s.undecrypted_messages(&c, DECRYPT_PAGE)).await {
             Ok(rows) => rows,
@@ -2570,7 +2599,11 @@ fn spawn_decrypt(client: Client, tx: mpsc::UnboundedSender<AppEvent>, store: Sto
 /// The operation stream, resuming at `from` (the stored position) so events
 /// that happened while rune was closed are replayed first.
 fn spawn_stream(client: Client, tx: mpsc::UnboundedSender<AppEvent>, from: Option<i64>) {
-    tokio::spawn(async move {
+    let (report, lost) = (
+        tx.clone(),
+        AppEvent::Failed(Job::Stream, format!("event stream stopped: {}", guard::LOST)),
+    );
+    guard::spawn(report, lost, async move {
         // First run: start from now, and remember that, so the next start
         // replays whatever happens after this point even if nothing happens now.
         let from = match from {
@@ -3179,7 +3212,9 @@ impl App {
     #[cfg(not(test))]
     fn start_receipt(&mut self, s: receipts::Send) {
         let (client, tx, ticket) = (self.client.clone(), self.tx.clone(), s.ticket);
-        let task = tokio::spawn(async move {
+        let lost = AppEvent::Receipt(s.clone(), receipts::Outcome::Retry);
+        let report = tx.clone();
+        let task = guard::spawn(report, lost, async move {
             let outcome = match client.mark_read(&s.chat, &s.id).await {
                 Ok(()) => receipts::Outcome::Acked,
                 Err(e) => {
@@ -4473,7 +4508,7 @@ impl App {
                     c.last_id = id.or(c.last_id.take());
                 }
                 if counted {
-                    c.unread += 1;
+                    c.unread = c.unread.saturating_add(1);
                 }
             }
             None => {
@@ -4721,7 +4756,11 @@ impl App {
                 Job::ChatList => spawn_chat_list(self.client.clone(), self.tx.clone()),
                 Job::Invitations => {
                     let (client, tx) = (self.client.clone(), self.tx.clone());
-                    tokio::spawn(async move { fetch_invitations(&client, &tx).await });
+                    guard::spawn(
+                        tx.clone(),
+                        AppEvent::Failed(Job::Invitations, format!("invitations failed: {}", guard::LOST)),
+                        async move { fetch_invitations(&client, &tx).await },
+                    );
                 }
                 Job::Contacts => {
                     spawn_contacts(self.client.clone(), self.tx.clone(), self.store.clone(), true)
@@ -4904,6 +4943,11 @@ impl App {
                 self.on_server_chats(server)
             }
             AppEvent::Failed(job, msg) => self.on_failed(job, msg),
+            AppEvent::Panicked => {
+                self.status = "something failed in the background (run with --log for details)".into();
+                // Whatever the failing code wrote to the terminal is painted over.
+                self.needs_clear = true;
+            }
             AppEvent::PluginLoaded(done) => {
                 let fx = self.plugins.loaded(*done);
                 self.apply_plugin_effects(fx);
@@ -8325,13 +8369,10 @@ async fn start() -> Result<(), Box<dyn std::error::Error>> {
     keymap::set_lone_modifiers(keyboard_enhancement);
     let mouse = opts.mouse && crossterm::execute!(std::io::stdout(), EnableMouseCapture).is_ok();
     let _ = crossterm::execute!(std::io::stdout(), EnableBracketedPaste, EnableFocusChange);
-    // ratatui's panic hook restores raw mode and the screen; switch the
-    // extra modes off too, or a panic leaves the shell receiving mouse codes.
-    let restore_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        disable_terminal_modes(keyboard_enhancement, mouse);
-        restore_hook(info);
-    }));
+    // A panic must not leave the shell receiving mouse codes.
+    guard::install_panic_hook(tx.clone(), move || {
+        disable_terminal_modes(keyboard_enhancement, mouse)
+    });
     let plugin_dir = opts.plugins.clone().or_else(plugins::default_dir);
     let mut app = App::new(client, me, tx, store.clone());
     app.accounts_dir = accounts_dir.clone();
@@ -9077,8 +9118,33 @@ mod tests {
         a
     }
 
+    #[test]
+    fn extreme_server_numbers_do_not_overflow() {
+        let mut a = app();
+        for c in &mut a.chats {
+            c.unread = u32::MAX;
+        }
+        for (i, m) in a.messages.get_mut("Ua").unwrap().iter_mut().enumerate() {
+            m.time = [i64::MIN, i64::MAX, 0][i];
+        }
+        a.open_chat("Ua".into());
+        screen(&mut a);
+    }
+
+    #[test]
+    fn a_background_panic_is_reported_and_repainted() {
+        let mut a = app();
+        a.on_event(AppEvent::Panicked);
+        assert!(a.status.contains("background"));
+        assert!(a.needs_clear);
+    }
+
     fn screen(a: &mut App) -> String {
-        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        screen_at(a, 100, 30)
+    }
+
+    fn screen_at(a: &mut App, w: u16, h: u16) -> String {
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
         term.draw(|f| a.draw(f)).unwrap();
         term.backend()
             .buffer()

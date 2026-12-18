@@ -352,6 +352,11 @@ Shift-Enter seen — remembered per `TERM_PROGRAM`/`TERM` as `cache.shift-enter.
 hints need the kitty protocol too: without it (`keymap::lone_modifiers`) the help screen adds
 `plugin_ui::lone_modifiers_note`.
 
+**Panics (`guard.rs`).** Only a UI-thread panic restores the terminal; one on any other thread is caught
+(tokio, the plugin sandbox), so the hook logs it and posts `AppEvent::Panicked`. A spawned task whose result
+the app waits for goes through `guard::spawn` with the event to send instead (so nothing stays loading and the
+stream restarts). Library and store mutexes recover from poisoning (`PoisonError::into_inner`).
+
 **Plugins (`src/bin/rune-tui/plugins/`, `overlays/plugin_ui.rs`, `plugin-sdk/`;
 contract in `docs/PLUGINS.md`).** WebAssembly modules run by their own wasmtime
 `Engine` (fuel metering, epoch interruption for wall-clock deadlines, `StoreLimits`), not `ltsm`'s.

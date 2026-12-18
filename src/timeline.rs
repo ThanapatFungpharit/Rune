@@ -28,6 +28,7 @@
 //! live testing found they need the channel token plus `X-Line-Mid: <group
 //! mid>` (see [`crate::album`]).
 
+use std::sync::PoisonError;
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -108,7 +109,12 @@ impl Client {
     /// The timeline channel access token (cached until shortly before it expires).
     pub(crate) async fn channel_token(&self, renew: bool) -> Result<String> {
         if !renew
-            && let Some((t, exp)) = self.timeline.lock().unwrap().channel_token.clone()
+            && let Some((t, exp)) = self
+                .timeline
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .channel_token
+                .clone()
             && exp > now_ms() + 60_000
         {
             return Ok(t);
@@ -130,7 +136,10 @@ impl Client {
             .get("expiration")
             .and_then(value_i64)
             .unwrap_or_else(|| now_ms() + 10 * 60_000);
-        self.timeline.lock().unwrap().channel_token = Some((tok.clone(), exp));
+        self.timeline
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .channel_token = Some((tok.clone(), exp));
         Ok(tok)
     }
 
@@ -183,7 +192,13 @@ impl Client {
 
     /// Our region code (from the profile; cached).
     async fn region(&self) -> Result<String> {
-        if let Some(r) = self.timeline.lock().unwrap().region.clone() {
+        if let Some(r) = self
+            .timeline
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .region
+            .clone()
+        {
             return Ok(r);
         }
         let r = self
@@ -192,7 +207,10 @@ impl Client {
             .region_code
             .filter(|r| !r.is_empty())
             .ok_or_else(|| Error::Protocol("the profile has no regionCode".into()))?;
-        self.timeline.lock().unwrap().region = Some(r.clone());
+        self.timeline
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .region = Some(r.clone());
         Ok(r)
     }
 

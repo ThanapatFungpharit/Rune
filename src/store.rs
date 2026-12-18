@@ -36,6 +36,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::sync::PoisonError;
 use std::sync::{Arc, Mutex};
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -803,8 +804,14 @@ impl Store {
         self.path.as_deref()
     }
 
+    /// The connection, also after a panic in an earlier call: unwinding rolled
+    /// its transaction back, so the database is as it was before that call.
+    fn lock_conn(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn with<R>(&self, f: impl FnOnce(&mut Connection) -> rusqlite::Result<R>) -> Result<R> {
-        f(&mut self.conn.lock().unwrap()).map_err(db_err)
+        f(&mut self.lock_conn()).map_err(db_err)
     }
 
     fn active_profile(c: &Connection) -> rusqlite::Result<String> {
@@ -992,7 +999,7 @@ impl Store {
     /// Tie the database to an account. If it holds another account's data,
     /// that data is wiped first (returns `true` then); profile pins are kept.
     pub fn bind_account(&self, my_mid: &str) -> Result<bool> {
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.lock_conn();
         let tx = conn.transaction().map_err(db_err)?;
         let old_owner: Option<String> = tx
             .query_row("SELECT value FROM meta WHERE key = 'owner'", [], |r| r.get(0))
@@ -1340,7 +1347,7 @@ impl Store {
     /// Add an empty pin profile to the bound account (at the end of the
     /// list; the active one stays active).
     pub fn create_pin_profile(&self, name: &str) -> Result<PinProfile> {
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.lock_conn();
         let tx = conn.transaction().map_err(db_err)?;
         let account = Self::active_profile(&tx).map_err(db_err)?;
         Self::active_pin_profile_id(&tx, &account).map_err(db_err)?;
@@ -1366,7 +1373,7 @@ impl Store {
 
     /// Rename one of the bound account's pin profiles.
     pub fn rename_pin_profile(&self, id: i64, name: &str) -> Result<()> {
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.lock_conn();
         let tx = conn.transaction().map_err(db_err)?;
         let account = Self::own_pin_profile(&tx, id)?;
         let name = Self::pin_profile_name(&tx, &account, name, Some(id))?;
@@ -1382,7 +1389,7 @@ impl Store {
     /// one cannot be deleted; deleting the active one activates its
     /// neighbour (the next one, else the previous one).
     pub fn delete_pin_profile(&self, id: i64) -> Result<()> {
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.lock_conn();
         let tx = conn.transaction().map_err(db_err)?;
         let account = Self::own_pin_profile(&tx, id)?;
         let profiles = Self::pin_profiles_in(&tx, &account).map_err(db_err)?;
@@ -1405,7 +1412,7 @@ impl Store {
 
     /// Make one of the bound account's pin profiles the active one.
     pub fn switch_pin_profile(&self, id: i64) -> Result<()> {
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.lock_conn();
         let tx = conn.transaction().map_err(db_err)?;
         let account = Self::own_pin_profile(&tx, id)?;
         Self::set_active_pin_profile(&tx, &account, id).map_err(db_err)?;
@@ -1487,7 +1494,7 @@ impl Store {
 
     /// Move a pin by `delta` positions. Returns false if it cannot be moved.
     pub fn move_pinned(&self, mid: &str, delta: i32) -> Result<bool> {
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.lock_conn();
         let tx = conn.transaction().map_err(db_err)?;
         let profile = Self::current_pin_profile(&tx).map_err(db_err)?;
         let invited: bool = tx
@@ -1529,7 +1536,7 @@ impl Store {
     /// Set the complete pin order of the active pin profile. `order` must
     /// contain each currently pinned chat exactly once.
     pub fn set_pinned_order(&self, order: &[String]) -> Result<()> {
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.lock_conn();
         let tx = conn.transaction().map_err(db_err)?;
         let profile = Self::current_pin_profile(&tx).map_err(db_err)?;
         let current = Self::pinned_chats_in(&tx, profile).map_err(db_err)?;
@@ -3981,5 +3988,22 @@ mod tests {
             let (store, _) = Store::open_protected(&db.0, &keychain).unwrap();
             assert_filled(&store);
         }
+    }
+
+    #[test]
+    fn a_panic_in_one_call_leaves_the_store_usable() {
+        let store = Store::open_in_memory().unwrap();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = store.with(|c| -> rusqlite::Result<()> {
+                let tx = c.transaction()?;
+                tx.execute("INSERT INTO meta (key, value) VALUES ('half', 'done')", [])?;
+                panic!("boom")
+            });
+        }));
+        assert!(panicked.is_err());
+        // The unfinished write was rolled back and later calls work.
+        assert_eq!(store.get("half").unwrap(), None);
+        store.set("k", "v").unwrap();
+        assert_eq!(store.get("k").unwrap().as_deref(), Some("v"));
     }
 }

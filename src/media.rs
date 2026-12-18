@@ -29,6 +29,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::PoisonError;
 use std::time::{Duration, Instant};
 
 use aes::Aes256;
@@ -526,7 +527,7 @@ fn parse_encrypted_token(raw: &str) -> Option<String> {
 
 impl Client {
     fn media(&self) -> std::sync::MutexGuard<'_, MediaState> {
-        self.media.lock().unwrap()
+        self.media.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The cached OBS token, fetched if there is none or if the cached one is
