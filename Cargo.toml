@@ -38,7 +38,7 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", optional = true, default-features = false, features = ["env-filter", "fmt", "std"] }
 unicode-width = { version = "0.2.3", optional = true }
 url = "2.5.9"
-wasmtime = { version = "50.0.4", default-features = false, features = ["cranelift", "runtime", "std", "parallel-compilation"] }
+wasmtime = { version = "51.0.1", default-features = false, features = ["cranelift", "runtime", "std", "parallel-compilation"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { version = "0.14.2", default-features = false, features = ["location", "tokio"] }
