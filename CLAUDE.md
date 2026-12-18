@@ -234,7 +234,11 @@ restarts its wait whenever `subscribe_tokens` fires.
 `graphics/` holds picture code (`picture`, `piccache`, `cells`, `anim`, `avatar`, `fetchq`),
 `overlays/` the screens drawn over the chat (`modal`, `attach`, `stickers`,
 `settings`, `profile`, `albums`, `plugin_ui`); `input`, `keymap`, `links` sit
-beside `main.rs`, as do `cli`, `clipboard` (`c` copies a text message: `wl-copy`/`xclip`/`xsel`/`pbcopy`,
+beside `main.rs`, as does `chrome` (the shared frame: main panes are unboxed — a `chrome::header`
+bar each, `chrome::divider` between them, `chrome::rule`/pills — and every overlay draws its box
+with `chrome::overlay`: breadcrumb title, keys on the bottom edge, one column of padding; messages
+are filled bubbles (`Look`: fill, selection bar, time/read meta beside the last row), grouped per
+sender within `GROUP_GAP_MS`, with day separators and short conversations anchored to the bottom), as do `cli`, `clipboard` (`c` copies a text message: `wl-copy`/`xclip`/`xsel`/`pbcopy`,
 else OSC 52; under `cfg(test)` into `clipboard::COPIED`), `notice`, `receipts`, `retry` and `theme` (every colour by role — `theme::t().accent`, `theme::muted()` — dark and light palettes, Auto from `COLORFGBG`, xterm-256 fallback without `COLORTERM=truecolor`; never hard-code a `Color` in drawing code). Child modules `use crate::*` and `main.rs` re-imports each by
 its short name, so `picture::…`, `modal::…` paths work everywhere. Single `App` state
 driven by a `tokio::select!` over crossterm events and an `mpsc` of `AppEvent`s;

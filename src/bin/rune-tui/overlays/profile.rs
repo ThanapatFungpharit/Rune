@@ -231,7 +231,11 @@ pub fn spawn_profile(
     show_cached: bool,
     shown: bool,
 ) {
-    tokio::spawn(async move {
+    let (report, lost) = (
+        tx.clone(),
+        AppEvent::Profile(mid.clone(), Err(guard::LOST.into())),
+    );
+    guard::spawn(report, lost, async move {
         // Store reads run on the blocking pool, not on this task's thread.
         let stored = |key: String| {
             let store = store.clone();
@@ -665,23 +669,17 @@ impl App {
             return;
         };
         let area = crate::layout::sheet(area, 76);
-        crate::picture::cover(f, area);
         self.hit.profile = Some(area);
         let kind = if mid == self.me {
-            " My profile "
+            "My profile"
         } else if MidType::of(&mid) == MidType::User {
-            " Profile "
+            "Profile"
         } else {
-            " Group "
+            "Group"
         };
-        let block = Block::bordered()
-            .border_type(BorderType::Rounded)
-            .border_style(Style::new().fg(theme::t().accent))
-            .title(kind)
-            // Its own keys, also under an overlay opened from it.
-            .title_bottom(frame_hint(&keymap::hint(keymap::Ctx::Profile, |_| true), area));
-        let inner = block.inner(area);
-        f.render_widget(block, area);
+        // Its own keys, also under an overlay opened from it.
+        let hint = keymap::hint(keymap::Ctx::Profile, |_| true);
+        let inner = crate::chrome::overlay(f, area, kind, &hint);
         let accent = sender_color(&mid);
         let fallback_name = self.name(&mid);
         let btns = self.profile_buttons();

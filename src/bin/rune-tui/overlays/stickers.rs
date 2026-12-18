@@ -277,7 +277,8 @@ impl App {
         }
         if !fresh {
             let (client, tx) = (self.client.clone(), self.tx.clone());
-            tokio::spawn(async move {
+            let (report, lost) = (tx.clone(), AppEvent::StickerPackages(Err(guard::LOST.into())));
+            guard::spawn(report, lost, async move {
                 let res = client.owned_sticker_packages().await.map_err(|e| e.to_string());
                 let _ = tx.send(AppEvent::StickerPackages(res));
             });
@@ -372,7 +373,8 @@ impl App {
         }
         if !fresh {
             let (client, tx) = (self.client.clone(), self.tx.clone());
-            tokio::spawn(async move {
+            let (report, lost) = (tx.clone(), AppEvent::EmojiPackages(Err(guard::LOST.into())));
+            guard::spawn(report, lost, async move {
                 let res = client.owned_emoji_packages().await.map_err(|e| e.to_string());
                 let _ = tx.send(AppEvent::EmojiPackages(res));
             });
@@ -488,7 +490,6 @@ impl App {
 
     pub fn draw_stickers(&mut self, f: &mut Frame, area: Rect, s: &mut Stickers, hint: String) {
         let r = modal::popup(area, 100, area.height.saturating_sub(2).max(14));
-        crate::picture::cover(f, r);
         self.hit.modal = Some(r);
         let emoji = matches!(s.pick, Pick::Emoji(_));
         let title = match &self.open {
@@ -496,13 +497,7 @@ impl App {
             Some(chat) => format!(" 😀 Sticker to {} ", self.name(chat)),
             None => " 😀 Sticker ".into(),
         };
-        let block = Block::bordered()
-            .border_type(BorderType::Rounded)
-            .border_style(Style::new().fg(theme::t().accent))
-            .title(Span::styled(title, Style::new().bold()))
-            .title_bottom(frame_hint(&hint, r));
-        let inner = block.inner(r);
-        f.render_widget(block, r);
+        let inner = crate::chrome::overlay(f, r, &title, &hint);
         let [tabs_row, grid] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(inner);
         let name = s.tabs.get(s.tab).map(|t| t.0.clone()).unwrap_or_default();
         let mut tab_line = format!("◀ {name} ▶  ({}/{})", s.tab + 1, s.tabs.len());

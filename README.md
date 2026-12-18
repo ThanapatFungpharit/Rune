@@ -295,8 +295,10 @@ conversation on the right, an input line at the bottom; new messages arrive
 live from the operation stream. Sealed chats work transparently (decrypt on
 receive, seal on send). Images, video previews and stickers appear as inline
 thumbnails; a viewer shows them full-size, and any media can be saved or opened.
-Text messages sit in rounded bubbles: yours on the right, everyone else's on
-the left, word-wrapped to three quarters of the pane.
+Text messages sit in shaded bubbles: yours on the right, everyone else's on
+the left, word-wrapped to three quarters of the pane, with the time (and, on
+yours, who has read it) beside each one. Messages a sender sends minutes apart
+form one block under a single name, and a separator marks each new day.
 Pinned chats live in named **pin lists**: each LINE account has its own lists (a `Default` list holds pins made before
 lists existed), one of them is active,
 and each keeps its own order. *Pin lists…* in the main menu (`Ctrl-x`) or
@@ -306,7 +308,7 @@ moves to the top of the pinned section until it is read, then returns to its
 place (several unread pins keep their pin order). Other unread chats (not
 muted ones) likewise sit right under the pins, newest first, until read, then
 drop back to where their last activity puts them. Unread chats scrolled out of
-view are counted on the list's border (`▲ n unread` above, `▼ n unread` below;
+view are counted on the list's header and footer (`▲ n unread` above, `▼ n unread` below;
 click one to jump there), and `u` selects the nearest unread chat. Lists and the
 active choice are stored locally and survive restarts.
 Links are underlined and open in your browser on click (or `Enter` on
@@ -445,7 +447,7 @@ cannot be changed, so a mistake can always be undone.
 | `Ctrl-r`                                                                         | read receipts on / off (saved; read chats without others seeing it)                                                                                             |
 | chat list: `n`                                                                   | new group (name, then pick friends)                                                                                                                             |
 | chat list: `K` / `J`                                                             | move the selected pinned chat up / down                                                                                                                         |
-| `Tab`                                                                            | jump between the chat list and the open chat                                                                                                                    |
+| `Tab` / `Shift-Tab`                                                              | chat list → message line → messages and round again; `Shift-Tab` goes the other way                                                                             |
 | `Esc`                                                                            | back: viewer → messages → typing → chat list                                                                                                                    |
 | typing: `←` `→` `Home` `End` `Delete` `Backspace`                                | edit the message at the cursor (`Home` / `End`: start / end of the line)                                                                                        |
 | typing: `Ctrl-←` `Ctrl-→` `Ctrl-w` `Ctrl-u` `Ctrl-k`                             | previous / next word, delete the word before the cursor, delete to the start / end of the line (every text field)                                               |
@@ -572,7 +574,7 @@ Downloads stays.
 
 Opening a chat marks it as read (others see the read receipt) unless you
 pass `--no-read-receipts` or turn read receipts off (`Ctrl-r` anywhere, or in
-the settings or the main menu; a yellow *receipts off* badge sits on the chat list and the message line while they
+the settings or the main menu; a yellow *receipts off* badge sits at the right of the status line while they
 are). With them off a chat also stays unread here — its count, bold name and
 *Unread Messages* divider remain, as they do on your phone — until it is read
 with receipts on or on another device.

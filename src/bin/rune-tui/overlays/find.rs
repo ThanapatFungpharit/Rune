@@ -223,18 +223,9 @@ impl App {
     pub fn draw_find(&mut self, f: &mut Frame, area: Rect, find: &mut Find, hint: String) {
         let t = theme::t();
         let r = modal::popup(area, 90, (area.height * 4 / 5).max(10));
-        crate::picture::cover(f, r);
         self.hit.modal = Some(r);
-        let block = Block::bordered()
-            .border_type(BorderType::Rounded)
-            .border_style(Style::new().fg(t.accent))
-            .title(Span::styled(
-                format!(" 🔎 Search in {} ", self.name(&find.chat)),
-                Style::new().bold(),
-            ))
-            .title_bottom(frame_hint(&hint, r));
-        let inner = block.inner(r);
-        f.render_widget(block, r);
+        let title = format!("🔎 {} › Search", self.name(&find.chat));
+        let inner = crate::chrome::overlay(f, r, &title, &hint);
         let [field, count, list] =
             Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Min(1)]).areas(inner);
         let (shown, cursor) = find.query.view(field.width.saturating_sub(3) as usize);

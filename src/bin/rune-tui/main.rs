@@ -113,6 +113,7 @@ use ratatui_image::FilterType;
 use ratatui_image::picker::Picker;
 use ratatui_image::picker::ProtocolType;
 
+mod chrome;
 mod cli;
 mod clipboard;
 mod graphics;
@@ -842,6 +843,44 @@ fn hhmm(ms: i64) -> String {
     }
 }
 
+/// The time of day for a message (its day is on the separator above it).
+fn clock(ms: i64) -> String {
+    use chrono::TimeZone;
+    chrono::Local
+        .timestamp_millis_opt(ms)
+        .single()
+        .map_or(String::new(), |t| t.format("%H:%M").to_string())
+}
+
+/// The local calendar day of a time, for day separators and grouping.
+fn day_of(ms: i64) -> Option<chrono::NaiveDate> {
+    use chrono::TimeZone;
+    chrono::Local
+        .timestamp_millis_opt(ms)
+        .single()
+        .map(|t| t.date_naive())
+}
+
+/// A day separator's text: Today, Yesterday, a weekday this week, else a date.
+fn day_label(ms: i64) -> String {
+    let Some(day) = day_of(ms) else {
+        return String::new();
+    };
+    let today = chrono::Local::now().date_naive();
+    match (today - day).num_days() {
+        0 => "Today".into(),
+        1 => "Yesterday".into(),
+        2..=6 => day.format("%A").to_string(),
+        _ if chrono::Datelike::year(&day) == chrono::Datelike::year(&today) => {
+            day.format("%a %-d %b").to_string()
+        }
+        _ => day.format("%-d %b %Y").to_string(),
+    }
+}
+
+/// Messages from one sender less than this apart are drawn as one block.
+const GROUP_GAP_MS: i64 = 5 * 60 * 1000;
+
 /// Rows per chat-list entry: name, preview, spacer.
 const CHAT_ROW_H: u16 = 3;
 /// Column (inside the list) where entry text starts: accent bar + 4-wide avatar.
@@ -1320,34 +1359,58 @@ fn mine_of(line: &Line) -> bool {
 /// One drawn bubble row and the links on it.
 type BubbleRow = (Line<'static>, Vec<LinkSpan>);
 
-/// A message bubble: `text` wrapped to at most `max_w` columns (borders
-/// included) inside a rounded box, with a one-column margin on the outer side.
-/// Web links are underlined and reported per row so clicks can open them.
-fn bubble(text: &str, max_w: usize, right: bool, border: Style, body: Style) -> Vec<BubbleRow> {
+/// How a bubble is drawn: its background (and text style), the selection
+/// bar in its outer margin, and what sits beside its last row.
+#[derive(Clone, Default)]
+struct Look {
+    /// The bubble's background and text style.
+    fill: Style,
+    /// The selection: a bar of this style in the outer margin.
+    marker: Option<Style>,
+    /// Time and read marks, beside the last row on the inner side.
+    meta: Vec<Span<'static>>,
+}
+
+impl Look {
+    fn meta_w(&self) -> usize {
+        match self.meta.iter().map(Span::width).sum::<usize>() {
+            0 => 0,
+            w => w + 1,
+        }
+    }
+
+    /// The outer margin: the selection bar or a blank column.
+    fn margin(&self) -> Span<'static> {
+        match self.marker {
+            Some(style) => Span::styled("▌", style),
+            None => Span::raw(" "),
+        }
+    }
+}
+
+/// A message bubble: `text` wrapped on a filled background, at most `max_w`
+/// columns wide with its padding and its one-column outer margin, plus the
+/// look's meta beside the last row. Ours (`right`) are right-aligned with
+/// the meta on their left. Web links are underlined and reported per row
+/// (offsets from the row's first column) so clicks can open them.
+fn bubble(text: &str, max_w: usize, right: bool, look: &Look) -> Vec<BubbleRow> {
     // Which link (if any) each character of `text` belongs to.
     let ranges = links::find_links(text);
     let flags: Vec<(char, Option<usize>)> = text
         .char_indices()
         .map(|(i, c)| (c, ranges.iter().position(|r| r.contains(&i))))
         .collect();
-    let link_style = body.fg(theme::t().link).underlined();
-    let lines = wrap(text, max_w.saturating_sub(4).max(1));
+    let fill = look.fill;
+    let link_style = fill.fg(theme::t().link).underlined();
+    let mut lines = wrap(text, max_w.saturating_sub(3).max(1));
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
     let inner = lines.iter().map(|l| l.width()).max().unwrap_or(0);
-    let edge = |l: &str, r: &str| Span::styled(format!("{l}{}{r}", "─".repeat(inner + 2)), border);
-    let place = |mut spans: Vec<Span<'static>>| {
-        if right {
-            spans.push(Span::raw(" "));
-            Line::from(spans).right_aligned()
-        } else {
-            spans.insert(0, Span::raw(" "));
-            Line::from(spans)
-        }
-    };
-    // Content starts after the margin (left bubbles) and "│ ".
-    let base: u16 = if right { 2 } else { 3 };
-    let mut out = vec![(place(vec![edge("╭", "╮")]), Vec::new())];
+    let last = lines.len() - 1;
+    let mut out = Vec::with_capacity(lines.len());
     let mut p = 0;
-    for l in lines {
+    for (n, l) in lines.into_iter().enumerate() {
         // Walk the original text alongside the wrapped line (wrapping only
         // drops spaces and newlines) to recover each character's link.
         let mut runs: Vec<(String, Option<usize>)> = Vec::new();
@@ -1362,9 +1425,17 @@ fn bubble(text: &str, max_w: usize, right: bool, border: Style, body: Style) -> 
                 _ => runs.push((c.to_string(), link)),
             }
         }
-        let mut spans = vec![Span::styled("│", border), Span::styled(" ", body)];
+        let with_meta = n == last && !look.meta.is_empty();
+        let mut spans = Vec::new();
+        if !right {
+            spans.push(look.margin());
+        } else if with_meta {
+            spans.extend(look.meta.iter().cloned());
+            spans.push(Span::raw(" "));
+        }
+        spans.push(Span::styled(" ", fill));
+        let mut col: u16 = spans.iter().map(|s| s.width() as u16).sum();
         let mut found = Vec::new();
-        let mut col = base;
         for (run, link) in runs {
             let w = run.width() as u16;
             match link {
@@ -1376,15 +1447,23 @@ fn bubble(text: &str, max_w: usize, right: bool, border: Style, body: Style) -> 
                     });
                     spans.push(Span::styled(run, link_style));
                 }
-                None => spans.push(Span::styled(run, body)),
+                None => spans.push(Span::styled(run, fill)),
             }
             col += w;
         }
-        spans.push(Span::styled(format!("{} ", " ".repeat(inner - l.width())), body));
-        spans.push(Span::styled("│", border));
-        out.push((place(spans), found));
+        spans.push(Span::styled(format!("{} ", " ".repeat(inner - l.width())), fill));
+        let line = if right {
+            spans.push(look.margin());
+            Line::from(spans).right_aligned()
+        } else {
+            if with_meta {
+                spans.push(Span::raw(" "));
+                spans.extend(look.meta.iter().cloned());
+            }
+            Line::from(spans)
+        };
+        out.push((line, found));
     }
-    out.push((place(vec![edge("╰", "╯")]), Vec::new()));
     out
 }
 
@@ -1915,12 +1994,22 @@ fn plugin_keys_answer(ctx: keymap::Ctx) -> bool {
     )
 }
 
+/// Text columns of a message line `width` columns wide: the prompt before
+/// the text and a column after it.
+fn composer_text_w(width: u16) -> usize {
+    width.saturating_sub(COMPOSER_PROMPT_W + 1) as usize
+}
+
+/// The message line's prompt (`› `, with the margin before it).
+const COMPOSER_PROMPT_W: u16 = 3;
+
 /// A frame's bottom title for `hint`, fitted between the corners of `frame`.
 fn frame_hint(hint: &str, frame: Rect) -> Span<'static> {
-    Span::styled(
-        keymap::fit_hint(hint, frame.width.saturating_sub(2) as usize),
-        theme::muted(),
-    )
+    let fitted = keymap::fit_hint(hint.trim(), frame.width.saturating_sub(4) as usize);
+    if fitted.is_empty() {
+        return Span::raw("");
+    }
+    Span::styled(format!(" {fitted} "), theme::muted())
 }
 
 fn status_is_error(status: &str) -> bool {
@@ -5874,6 +5963,7 @@ impl App {
             Some(Cmd::PageDown) => self.move_chat_sel(self.chat_page()),
             // The query stays for coming back (see `App::left_search`).
             Some(Cmd::SwitchFocus) if self.open.is_some() => self.focus = Focus::Input,
+            Some(Cmd::SwitchFocusBack) if self.open.is_some() => self.focus_messages(Focus::Input),
             cmd => {
                 let selected = self.selected_mid();
                 match self.chat_query.edit(cmd, k) {
@@ -5948,6 +6038,7 @@ impl App {
                 }
             }
             Some(Cmd::SwitchFocus) if self.open.is_some() => self.focus = Focus::Input,
+            Some(Cmd::SwitchFocusBack) if self.open.is_some() => self.focus_messages(Focus::Input),
             Some(Cmd::Menu) => {
                 if let Some(mid) = selected {
                     self.chat_menu(&mid);
@@ -5986,7 +6077,8 @@ impl App {
             Some(Cmd::Back) if self.replying.take().is_some() => {
                 self.status = "reply cancelled".into();
             }
-            Some(Cmd::Back | Cmd::SwitchFocus) => self.focus = Focus::Chats,
+            Some(Cmd::Back | Cmd::SwitchFocusBack) => self.focus = Focus::Chats,
+            Some(Cmd::SwitchFocus) => self.focus_messages(Focus::Chats),
             Some(Cmd::Up) if self.input.move_row(-1, width) => {}
             Some(Cmd::Down) => {
                 self.input.move_row(1, width);
@@ -6003,9 +6095,21 @@ impl App {
         }
     }
 
+    /// Tab's stop between the message line and the chat list: the newest
+    /// message selected, or the next stop (`otherwise`) when there is none.
+    fn focus_messages(&mut self, otherwise: Focus) {
+        match self.open_messages().len().checked_sub(1) {
+            Some(newest) => self.select_msg(Some(newest)),
+            None => self.focus = otherwise,
+        }
+    }
+
     /// Text columns of the composer as last drawn (0 before the first frame: no wrapping).
     fn input_width(&self) -> usize {
-        self.hit.input.width.saturating_sub(2) as usize
+        if self.hit.input.width == 0 {
+            return 0;
+        }
+        composer_text_w(self.hit.input.width)
     }
 
     fn messages_key(&mut self, cmd: Option<keymap::Cmd>, k: &KeyEvent) {
@@ -6025,7 +6129,7 @@ impl App {
                 }
             }
             Some(Cmd::Left | Cmd::SwitchFocus) => self.focus = Focus::Chats,
-            Some(Cmd::Right | Cmd::Back) => self.focus = Focus::Input,
+            Some(Cmd::Right | Cmd::Back | Cmd::SwitchFocusBack) => self.focus = Focus::Input,
             Some(Cmd::PageUp) => self.scroll_by(10),
             Some(Cmd::PageDown) => self.scroll_by(-10),
             Some(Cmd::Home) => self.select_msg((!self.open_messages().is_empty()).then_some(0)),
@@ -6535,14 +6639,26 @@ impl App {
         let chat_first = self.open.is_some() && self.focus != Focus::Chats;
         let panes = layout::panes(main, chat_first);
         match panes.list {
+            // Beside a conversation the list's last column is the divider.
+            Some(left) if panes.chat.is_some() && left.width > 1 => {
+                chrome::divider(f, left.right() - 1, left);
+                self.draw_chats(
+                    f,
+                    Rect {
+                        width: left.width - 1,
+                        ..left
+                    },
+                );
+            }
             Some(left) => self.draw_chats(f, left),
             None => self.hit.clear_list(),
         }
         match panes.chat {
             Some(right) => {
-                let rows = self.input.rows(right.width.saturating_sub(2) as usize).len();
+                let rows = self.input.rows(composer_text_w(right.width)).len();
                 let max_rows = (right.height / 3).clamp(1, INPUT_MAX_ROWS);
-                let input_h = (rows as u16).clamp(1, max_rows) + 2;
+                // The field's rows and the rule (or reply line) above them.
+                let input_h = (rows as u16).clamp(1, max_rows) + 1;
                 let [conv, input] =
                     Layout::vertical([Constraint::Min(3), Constraint::Length(input_h)]).areas(right);
                 self.draw_conversation(f, conv);
@@ -6560,8 +6676,18 @@ impl App {
             Some(keys) if !keys.is_empty() => format!("{help}{}{keys}", keymap::HINT_SEP),
             _ => help.to_owned(),
         };
-        let (message, hint) = status_line(&self.status, &hint, status.width as usize);
-        let mut spans = Vec::with_capacity(3);
+        // Lasting states sit on the right; the message and the keys take the rest.
+        let badges = self.status_badges();
+        let badges_w: usize = badges.iter().map(Span::width).sum();
+        let room = (status.width as usize).saturating_sub(badges_w + usize::from(badges_w > 0));
+        let badges = if room < 12 { Vec::new() } else { badges };
+        let room = if badges.is_empty() {
+            status.width as usize
+        } else {
+            room
+        };
+        let (message, hint) = status_line(&self.status, &hint, room);
+        let mut spans = Vec::with_capacity(4);
         if let Some(message) = message {
             // Failures stand out from progress and confirmations.
             let t = theme::t();
@@ -6574,8 +6700,14 @@ impl App {
             spans.push(Span::raw(" "));
         }
         spans.push(Span::styled(hint, theme::muted()));
-        let line = Line::from(spans);
-        f.render_widget(Paragraph::new(line), status);
+        let used: usize = spans.iter().map(Span::width).sum();
+        if !badges.is_empty() {
+            spans.push(Span::raw(
+                " ".repeat((status.width as usize).saturating_sub(used + badges_w)),
+            ));
+            spans.extend(badges);
+        }
+        f.render_widget(Paragraph::new(Line::from(spans)), status);
         self.hit.viewer = None;
         self.hit.profile = None;
         if self.viewer.is_some() {
@@ -6597,7 +6729,6 @@ impl App {
     fn draw_viewer(&mut self, f: &mut Frame, area: Rect) {
         let Some(id) = self.viewer.clone() else { return };
         let area = layout::sheet(area, u16::MAX);
-        picture::cover(f, area);
         self.hit.viewer = Some(area);
         // Links behind the viewer are covered now.
         self.hit.links.clear();
@@ -6610,16 +6741,9 @@ impl App {
             }
             None => " media ".into(),
         };
-        let block = Block::bordered()
-            .border_type(BorderType::Double)
-            .border_style(Style::new().fg(theme::t().accent))
-            .title(ellipsize(&title, area.width.saturating_sub(2) as usize))
-            .title_bottom(frame_hint(
-                &keymap::hint(keymap::Ctx::Viewer, |cmd| self.available(cmd)),
-                area,
-            ));
-        let inner = block.inner(area);
-        f.render_widget(block, area);
+        let hint = keymap::hint(keymap::Ctx::Viewer, |cmd| self.available(cmd));
+        let title = ellipsize(title.trim(), area.width.saturating_sub(4) as usize);
+        let inner = chrome::overlay(f, area, &title, &hint);
         match self.full.get_mut(&id) {
             Some(Load::Ready(media)) => {
                 let mut info = format!("{} · {:.1} KB", media.file_name, media.data.len() as f64 / 1024.0);
@@ -6682,30 +6806,14 @@ impl App {
         }
     }
 
-    /// Right-aligned on the chat list and the message line while read
-    /// receipts are off, so reading never marks anything by surprise.
-    fn receipts_badge(&self) -> Option<Line<'static>> {
-        (!self.read_receipts()).then(|| {
-            Line::styled(
-                " ◌ receipts off ",
-                Style::new().fg(theme::t().on_warn).bg(theme::warn_fill()).bold(),
-            )
-            .right_aligned()
-        })
-    }
-
-    fn block(&self, title: String, focused: bool) -> Block<'static> {
-        let t = theme::t();
-        let (border, title_style) = if focused {
-            (Style::new().fg(t.accent), Style::new().fg(t.text).bold())
-        } else {
-            (Style::new().fg(t.border), Style::new().fg(t.muted))
-        };
-        Block::bordered()
-            .border_type(BorderType::Rounded)
-            .border_style(border)
-            .title_style(title_style)
-            .title(title)
+    /// Lasting states on the right of the status line: read receipts off
+    /// (so reading never marks anything by surprise).
+    fn status_badges(&self) -> Vec<Span<'static>> {
+        let mut badges = Vec::new();
+        if !self.read_receipts() {
+            badges.push(chrome::warn_pill("◌ receipts off"));
+        }
+        badges
     }
 
     /// A search result for a friend who has no chat listed: Enter starts one.
@@ -6740,37 +6848,72 @@ impl App {
     }
 
     fn draw_chats(&mut self, f: &mut Frame, area: Rect) {
-        let list_area = if self.searching {
-            let search_area = Rect::new(area.x, area.y, area.width, area.height.min(3));
-            let block = self.block(" Search ".into(), self.focus == Focus::Chats);
-            let inner = block.inner(search_area);
-            let (shown, cursor) = self.chat_query.view(inner.width as usize);
-            f.render_widget(Paragraph::new(shown.to_owned()).block(block), search_area);
-            if self.focus == Focus::Chats
-                && self.modal.is_none()
-                && self.profile.is_empty()
-                && self.viewer.is_none()
-                && inner.height > 0
-            {
-                f.set_cursor_position(Position::new(inner.x + cursor, inner.y));
-            }
-            Rect::new(
-                area.x,
-                area.y.saturating_add(search_area.height),
-                area.width,
-                area.height.saturating_sub(search_area.height),
-            )
-        } else {
-            area
+        let t = theme::t();
+        let focused = self.focus == Focus::Chats;
+        // Header bar, the search field while searching, the list, and a
+        // footer while more chats can be loaded or unread ones are below.
+        let mut body = Rect {
+            y: area.y + 1,
+            height: area.height.saturating_sub(1),
+            ..area
         };
+        if self.searching && body.height > 0 {
+            let field = Rect { height: 1, ..body };
+            body.y += 1;
+            body.height -= 1;
+            let prompt = Style::new().fg(if focused { t.accent } else { t.muted }).bold();
+            let room = field.width.saturating_sub(COMPOSER_PROMPT_W + 1) as usize;
+            let (shown, cursor) = self.chat_query.view(room);
+            let text = if shown.is_empty() {
+                Span::styled(ellipsize("Search chats and friends", room), theme::muted())
+            } else {
+                Span::raw(shown.to_owned())
+            };
+            f.render_widget(
+                Paragraph::new(Line::from(vec![Span::styled(" › ", prompt), text]))
+                    .style(Style::new().bg(t.surface)),
+                field,
+            );
+            if focused && self.modal.is_none() && self.profile.is_empty() && self.viewer.is_none() {
+                f.set_cursor_position(Position::new(field.x + COMPOSER_PROMPT_W + cursor, field.y));
+            }
+        }
+        let list_area = body;
         let list_rows = self.list_rows();
         let words = self.search_words();
-        let inner_w = list_area.width.saturating_sub(2) as usize;
-        // Text starts after the accent bar, the avatar tile and a gap.
-        let text_w = inner_w.saturating_sub(CHAT_TEXT_X as usize + 1);
+        let (more, loading) = if words.is_empty() {
+            ("↓ at the end: more chats", "loading more chats…")
+        } else {
+            ("↓ at the end: search older chats", "searching older chats…")
+        };
+        let bottom = match self.more_chats {
+            _ if list_rows.is_empty() => None,
+            MoreChats::Ready(_) => Some(more),
+            MoreChats::Loading(_) => Some(loading),
+            MoreChats::Done => None,
+        };
+        // Whether unread chats are below, as the last frame left the list.
+        let below_before = {
+            let view = self.chat_view();
+            self.unread_rows().iter().any(|&k| k >= view.end)
+        };
+        let footer = (bottom.is_some() || below_before) && list_area.height >= 4;
+        let footer_row = footer.then(|| Rect {
+            y: list_area.bottom() - 1,
+            height: 1,
+            ..list_area
+        });
+        let list_area = Rect {
+            height: list_area.height - u16::from(footer),
+            ..list_area
+        };
+        let inner_w = list_area.width as usize;
+        // Text starts after the accent bar, the avatar tile and a gap, and
+        // keeps a column free on the right.
+        let text_w = inner_w.saturating_sub(CHAT_TEXT_X as usize + 2);
         let rows_h = CHAT_ROW_H as usize;
         // Avatars of the chats that can be on screen (fetched on first sight).
-        let rows = list_area.height.saturating_sub(2) as usize / rows_h + 1;
+        let rows = list_area.height as usize / rows_h + 1;
         let first = self.list.offset().min(self.list.selected().unwrap_or(0));
         let near: Vec<String> = list_rows
             .iter()
@@ -6925,12 +7068,12 @@ impl App {
                 // keep the usual blank spacer row.
                 let spacer = if pinned_end == Some(i) {
                     let label = match &self.pin_list {
-                        Some(list) => format!("── pinned · {list} ──"),
-                        None => "── pinned ──".into(),
+                        Some(list) => format!("pinned · {list}"),
+                        None => "pinned".into(),
                     };
-                    Line::from(Span::styled(label, theme::muted()))
+                    chrome::rule(&label, inner_w.saturating_sub(1))
                 } else if friends_start == Some(i + 1) {
-                    Line::from(Span::styled("── friends ──", theme::muted()))
+                    chrome::rule("friends", inner_w.saturating_sub(1))
                 } else {
                     Line::default()
                 };
@@ -6949,43 +7092,66 @@ impl App {
                 Line::styled(format!(" {more}"), theme::muted()),
             ]));
         }
-        let total_unread: u32 = self.chats.iter().map(|c| c.unread).sum();
-        let title = if !words.is_empty() {
+        self.hit.chats = list_area;
+        f.render_stateful_widget(List::new(items), list_area, &mut self.list);
+        // Unread chats out of view, from where the list scrolled to: a pill
+        // on the header (above) and on the footer (below), each leading to
+        // the nearest such chat when clicked.
+        let view = self.chat_view();
+        let unread = self.unread_rows();
+        let above = unread.iter().filter(|&&k| k < view.start).count();
+        let below = unread.iter().filter(|&&k| k >= view.end).count();
+        let pill_text = |arrow: &str, n: usize, room: u16| {
+            if room >= 34 {
+                format!("{arrow} {n} unread")
+            } else {
+                format!("{arrow} {n}")
+            }
+        };
+        let total_unread = self
+            .chats
+            .iter()
+            .fold(0u32, |sum, c| sum.saturating_add(c.unread));
+        let sub = if !words.is_empty() {
             match list_rows.len() {
-                1 => " Chats · 1 match ".to_owned(),
-                n => format!(" Chats · {n} matches "),
+                1 => " · 1 match".to_owned(),
+                n => format!(" · {n} matches"),
             }
         } else if total_unread > 0 {
-            format!(" Chats · {total_unread} unread ")
+            format!(" · {total_unread} unread")
         } else {
-            " Chats ".into()
+            String::new()
         };
-        let title_w = title.width() as u16;
-        let mut block = self.block(title, focused);
-        let mut receipts_w = 0;
-        if let Some(badge) = self.receipts_badge() {
-            receipts_w = badge.width() as u16;
-            block = block.title(badge);
+        let mut right = Vec::new();
+        self.hit.unread_above = None;
+        if above > 0 {
+            let pill = chrome::accent_pill(&pill_text("▲", above, area.width));
+            let w = pill.width() as u16;
+            // The header drops its right part when the title would not fit.
+            if w + 8 <= area.width {
+                self.hit.unread_above = Some(Rect::new(area.right() - w, area.y, w, 1));
+            }
+            right.push(pill);
         }
-        let (more, loading) = if words.is_empty() {
-            (" ↓ at the end: more chats ", " loading more chats… ")
-        } else {
-            (" ↓ at the end: search older chats ", " searching older chats… ")
-        };
-        let bottom = match self.more_chats {
-            _ if list_rows.is_empty() => None,
-            MoreChats::Ready(_) => Some(more),
-            MoreChats::Loading(_) => Some(loading),
-            MoreChats::Done => None,
-        };
-        if let Some(bottom) = bottom {
-            block = block.title_bottom(Line::styled(bottom, theme::muted()));
+        chrome::header(f, area, "Chats", &sub, right, focused);
+        self.hit.unread_below = None;
+        if let Some(row) = footer_row {
+            let pill = (below > 0).then(|| chrome::accent_pill(&pill_text("▼", below, row.width)));
+            let pill_w = pill.as_ref().map_or(0, |p| p.width());
+            let note = bottom.map_or(String::new(), |b| {
+                ellipsize(b, (row.width as usize).saturating_sub(pill_w + 2))
+            });
+            let mut spans = vec![Span::styled(format!(" {note}"), theme::muted())];
+            if let Some(pill) = pill {
+                let w = pill_w as u16;
+                spans.push(Span::raw(
+                    " ".repeat((row.width as usize).saturating_sub(note.width() + 1 + pill_w)),
+                ));
+                spans.push(pill);
+                self.hit.unread_below = Some(Rect::new(row.right().saturating_sub(w), row.y, w, 1));
+            }
+            f.render_widget(Paragraph::new(Line::from(spans)), row);
         }
-        let bottom_w = bottom.map_or(0, |b| b.width() as u16);
-        self.hit.chats = block.inner(list_area);
-        let list = List::new(items).block(block);
-        f.render_stateful_widget(list, list_area, &mut self.list);
-        self.draw_unread_indicators(f, list_area, (title_w, bottom_w), receipts_w);
         let inner = self.hit.chats;
         let visible: Vec<String> = list_rows
             .iter()
@@ -7001,58 +7167,12 @@ impl App {
         }
     }
 
-    /// Unread chats out of view: "▲ n unread" on the list's top border
-    /// (left of the receipts badge) and "▼ n unread" on its bottom one,
-    /// from where the last render scrolled to. Each is a click target
-    /// leading to the nearest such chat. `titles` are the widths of what the
-    /// borders already say on the left (top, bottom) and `receipts_w` of
-    /// the badge on the top right: free border space is used first, then a
-    /// shorter label, and only then the end of a title (never " Chats ").
-    fn draw_unread_indicators(&mut self, f: &mut Frame, area: Rect, titles: (u16, u16), receipts_w: u16) {
-        self.hit.unread_above = None;
-        self.hit.unread_below = None;
-        if area.height < 2 {
-            return;
-        }
-        let view = self.chat_view();
-        let rows = self.unread_rows();
-        let above = rows.iter().filter(|&&k| k < view.start).count();
-        let below = rows.iter().filter(|&&k| k >= view.end).count();
-        let style = Style::new().fg(theme::t().on_accent).bg(theme::t().accent).bold();
-        let right = area.right().saturating_sub(1);
-        let mut place = |count: usize, arrow: &str, y: u16, title_w: u16, right: u16| -> Option<Rect> {
-            if count == 0 {
-                return None;
-            }
-            let labels = [format!(" {arrow} {count} unread "), format!(" {arrow} {count} ")];
-            let lefts = [
-                area.x + 1 + title_w + 1,
-                area.x + 1 + title_w.min(" Chats ".len() as u16),
-            ];
-            let (label, left) = lefts
-                .iter()
-                .flat_map(|&left| labels.iter().map(move |l| (l, left)))
-                .find(|(l, left)| right >= left + l.width() as u16)?;
-            let w = label.width() as u16;
-            let r = Rect::new(right - w, y, w, 1);
-            debug_assert!(r.x >= left);
-            f.render_widget(Paragraph::new(Line::styled(label.clone(), style)), r);
-            Some(r)
-        };
-        let top_right = if receipts_w > 0 {
-            right.saturating_sub(receipts_w + 1)
-        } else {
-            right
-        };
-        self.hit.unread_above = place(above, "▲", area.y, titles.0, top_right);
-        self.hit.unread_below = place(below, "▼", area.bottom() - 1, titles.1, right);
-    }
-
     fn draw_conversation(&mut self, f: &mut Frame, area: Rect) {
-        let title = match &self.open {
+        let (title, sub) = match &self.open {
             Some(mid) => {
                 let muted = self.chats.iter().any(|c| &c.mid == mid && c.muted);
-                let mut t = format!(" {}{} ", self.name(mid), if muted { " 🔕" } else { "" });
+                let title = format!("{}{}", self.name(mid), if muted { " 🔕" } else { "" });
+                let mut sub = String::new();
                 if let Some((who, until)) = self.typing.get(mid)
                     && *until > std::time::Instant::now()
                 {
@@ -7061,15 +7181,18 @@ impl App {
                     } else {
                         format!("{} ", self.name(who))
                     };
-                    t.push_str(&format!("· ✎ {who}typing… "));
+                    sub = format!(" · ✎ {who}typing…");
                 }
-                t
+                (title, sub)
             }
-            None => " rune ".into(),
+            None => ("rune".to_owned(), String::new()),
         };
-        let block = self.block(title, self.focus == Focus::Messages);
-        let inner = block.inner(area);
-        f.render_widget(block, area);
+        chrome::header(f, area, &title, &sub, Vec::new(), self.focus == Focus::Messages);
+        let inner = Rect {
+            y: area.y + 1,
+            height: area.height.saturating_sub(1),
+            ..area
+        };
         self.hit.conv = inner;
         self.hit.conv_title = Rect::new(area.x, area.y, area.width, 1);
         self.hit.msgs.clear();
@@ -7174,62 +7297,90 @@ impl App {
         let selecting = self.focus == Focus::Messages && self.viewer.is_none();
         let unread_index = self.unread_index(&chat, msgs);
         let mut unread_row = None;
+        let t = theme::t();
         for (i, m) in msgs.iter().enumerate() {
+            let prev = i.checked_sub(1).map(|p| &msgs[p]);
+            let new_day = prev.is_none_or(|p| day_of(p.time) != day_of(m.time));
+            if new_day && m.time > 0 {
+                rows.push(Row::Text(Line::raw("")));
+                rows.push(Row::Text(
+                    Line::from(Span::styled(day_label(m.time), theme::muted().bold())).centered(),
+                ));
+            }
             if unread_index == Some(i) {
                 unread_row = Some(rows.len());
+                rows.push(Row::Text(Line::raw("")));
                 rows.push(Row::Text(
                     Line::from(Span::styled(
                         "── Unread Messages ──",
-                        Style::new().fg(theme::t().warn).bold(),
+                        Style::new().fg(t.warn).bold(),
                     ))
                     .centered(),
                 ));
+            }
+            // A run of messages from one sender, minutes apart, reads as one
+            // block: the name (and the gap before it) only on the first.
+            let continued = prev.is_some_and(|p| {
+                p.from == m.from
+                    && !new_day
+                    && unread_index != Some(i)
+                    && m.time.abs_diff(p.time) < GROUP_GAP_MS.unsigned_abs()
+                    && !p.unsent
+            });
+            if !continued {
+                rows.push(Row::Text(Line::raw("")));
             }
             let start = rows.len();
             let mine = m.from == self.me;
             let selected = selecting && self.sel == Some(i);
             let place = |l: Line<'static>| if mine { l.right_aligned() } else { l };
-            let mut head = Vec::new();
-            if selected {
-                head.push(Span::styled("▶ ", Style::new().fg(theme::t().accent).bold()));
-            }
-            // Same one-column margin as the bubbles and thumbnails.
-            if !mine {
-                head.push(Span::raw(" "));
+            // Others' name (with their picture first, as in LINE); ours has none.
+            if !mine && !continued {
+                let mut head = vec![Span::raw(" ")];
                 placed.push((rows.len(), MediaKey::Avatar(m.from.clone())));
-                // Others get their picture before the name, as in LINE.
                 if self.avatar_ready(&m.from) {
-                    let off = head.iter().map(Span::width).sum::<usize>() as u16;
-                    head_avatars.push((rows.len(), off, m.from.clone()));
+                    head_avatars.push((rows.len(), 1, m.from.clone()));
                     head.push(Span::raw("   "));
                 }
+                head.push(Span::styled(
+                    self.name(&m.from),
+                    Style::new().fg(sender_color(&m.from)).bold(),
+                ));
+                heads.push((rows.len(), m.from.clone()));
+                rows.push(Row::Text(Line::from(head)));
             }
-            head.push(Span::styled(
-                self.name(&m.from),
-                Style::new()
-                    .fg(if mine {
-                        theme::t().accent
-                    } else {
-                        sender_color(&m.from)
-                    })
-                    .bold(),
-            ));
-            head.push(Span::styled(format!("  {}", hhmm(m.time)), theme::muted()));
+            // Time and read marks beside the bubble.
+            let mut meta = Vec::new();
             if mine && !m.id.is_empty() && !m.unsent {
                 let n = readers_in(&read_state, &m.id).len();
                 let read = match (n, group_chat) {
-                    (0, _) => String::new(),
-                    (_, false) => "  ✓ Read".into(),
-                    (n, true) => format!("  ✓ Read by {n}"),
+                    (0, _) => None,
+                    (_, false) => Some("✓ Read ".to_owned()),
+                    (n, true) => Some(format!("✓ Read by {n} ")),
                 };
-                head.push(Span::styled(read, Style::new().fg(theme::t().accent)));
+                if let Some(read) = read {
+                    meta.push(Span::styled(read, Style::new().fg(t.accent)));
+                }
             }
-            if mine {
-                head.push(Span::raw(" "));
-            }
-            heads.push((rows.len(), m.from.clone()));
-            rows.push(Row::Text(place(Line::from(head))));
-            let quote_w = layout::bubble_width(width).saturating_sub(4);
+            meta.push(Span::styled(clock(m.time), theme::muted()));
+            let marker = selected.then(|| Style::new().fg(t.accent).bold());
+            let fill = if m.unsent {
+                theme::muted().italic()
+            } else if selected {
+                Style::new().bg(t.surface_hi)
+            } else if mine {
+                Style::new().bg(t.accent_soft)
+            } else {
+                Style::new().bg(t.surface)
+            };
+            let look = Look { fill, marker, meta };
+            let plain = Look {
+                meta: Vec::new(),
+                ..look.clone()
+            };
+            // Bubbles leave room for the meta beside them.
+            let bubble_w = layout::bubble_width(width).min(width.saturating_sub(look.meta_w() + 1));
+            let quote_w = bubble_w.saturating_sub(4);
             let quote = match &m.reply_to {
                 Some(id) => Some(format!(
                     "↩ {}",
@@ -7243,28 +7394,10 @@ impl App {
                 let line = if mine {
                     Line::from(vec![q, Span::raw(" ")])
                 } else {
-                    Line::from(vec![Span::raw(" "), q])
+                    Line::from(vec![Span::raw("  "), q])
                 };
                 rows.push(Row::Text(place(line)));
             }
-            let mut body_style = if m.unsent {
-                theme::muted().italic()
-            } else {
-                Style::new()
-            };
-            let mut border = Style::new().fg(if mine {
-                theme::t().accent
-            } else {
-                sender_color(&m.from)
-            });
-            if m.unsent {
-                border = theme::muted();
-            }
-            if selected {
-                body_style = body_style.bg(theme::t().surface_hi);
-                border = Style::new().fg(theme::t().text).bold();
-            }
-            let bubble_w = layout::bubble_width(width);
             let mut thumb = None;
             if m.is_visual() && (self.prefs.auto_pictures || self.thumbs.contains_key(&m.id)) {
                 match self.thumbs.get(&m.id) {
@@ -7297,32 +7430,44 @@ impl App {
                     for _ in 1..sz.height {
                         rows.push(Row::Pad);
                     }
+                    let mut meta_shown = false;
                     if m.raw.as_ref().is_some_and(|r| media_type(r) == ct::VIDEO) {
                         let mut text = m.text.clone();
                         if selected {
                             text.push_str("   ⏎ play");
                         }
-                        push_bubble(&mut rows, bubble(&text, bubble_w, mine, border, body_style));
-                    }
-                    if m.raw.as_ref().is_some_and(Message::is_animated_sticker) {
-                        let hint = if selected {
-                            "▶ animated · ⏎ play"
-                        } else {
-                            "▶ animated"
-                        };
-                        let span = Span::styled(hint, theme::muted());
-                        let line = if mine {
-                            Line::from(vec![span, Span::raw(" ")]).right_aligned()
-                        } else {
-                            Line::from(vec![Span::raw(" "), span])
-                        };
-                        rows.push(Row::Text(line));
+                        push_bubble(&mut rows, bubble(&text, bubble_w, mine, &look));
+                        meta_shown = true;
                     }
                     for code in self.qr.get(&m.id).into_iter().flatten() {
                         push_bubble(
                             &mut rows,
-                            bubble(&format!("▣ QR  {code}"), bubble_w, mine, border, body_style),
+                            bubble(&format!("▣ QR  {code}"), bubble_w, mine, &plain),
                         );
+                    }
+                    if !meta_shown {
+                        // Under the picture: the selection bar, a note, the meta.
+                        let mut parts = Vec::new();
+                        if m.raw.as_ref().is_some_and(Message::is_animated_sticker) {
+                            let hint = if selected {
+                                "▶ animated · ⏎ play"
+                            } else {
+                                "▶ animated"
+                            };
+                            parts.push(Span::styled(hint, theme::muted()));
+                            parts.push(Span::raw("  "));
+                        }
+                        let line = if mine {
+                            parts.extend(look.meta.iter().cloned());
+                            parts.push(look.margin());
+                            Line::from(parts).right_aligned()
+                        } else {
+                            let mut spans = vec![look.margin()];
+                            spans.extend(parts);
+                            spans.extend(look.meta.iter().cloned());
+                            Line::from(spans)
+                        };
+                        rows.push(Row::Text(line));
                     }
                 }
                 _ => {
@@ -7340,7 +7485,7 @@ impl App {
                     if selected && m.media_kind().is_none() && !links::find_links(&text).is_empty() {
                         text.push_str("   ⏎/u open link");
                     }
-                    push_bubble(&mut rows, bubble(&text, bubble_w, mine, border, body_style));
+                    push_bubble(&mut rows, bubble(&text, bubble_w, mine, &look));
                 }
             }
             if !m.reactions.is_empty() && !m.unsent {
@@ -7350,6 +7495,8 @@ impl App {
                 });
             }
             spans.push((start, rows.len()));
+        }
+        if !msgs.is_empty() {
             rows.push(Row::Text(Line::raw("")));
         }
         for (c, label) in &self.uploads {
@@ -7364,6 +7511,33 @@ impl App {
             }
         }
 
+        // A short conversation sits at the bottom, next to the message line.
+        let pad = height.saturating_sub(rows.len());
+        if pad > 0 {
+            rows.splice(
+                0..0,
+                std::iter::repeat_with(|| Row::Text(Line::raw(""))).take(pad),
+            );
+            for (r, _) in heads.iter_mut() {
+                *r += pad;
+            }
+            for (r, _, _) in head_avatars.iter_mut() {
+                *r += pad;
+            }
+            for (r, _) in placed.iter_mut() {
+                *r += pad;
+            }
+            for (r, _, _, _) in link_rows.iter_mut() {
+                *r += pad;
+            }
+            for (s0, s1) in spans.iter_mut() {
+                *s0 += pad;
+                *s1 += pad;
+            }
+            if let Some(r) = unread_row.as_mut() {
+                *r += pad;
+            }
+        }
         // Window: `scroll` rows up from the bottom, but keep the selection visible.
         let total = rows.len();
         let max_scroll = total.saturating_sub(height);
@@ -7387,17 +7561,7 @@ impl App {
             self.jump_unread = false;
         }
         self.scroll = self.scroll.min(max_scroll);
-        if self.scroll > 0 && area.height > 2 && area.width > 4 {
-            let key = if self.focus == Focus::Messages {
-                "End"
-            } else {
-                "PgDn"
-            };
-            let label = Line::styled(format!(" ↓ newer messages below · {key} "), Style::new().yellow())
-                .right_aligned();
-            let row = Rect::new(area.x + 2, area.y + area.height - 1, area.width - 4, 1);
-            f.render_widget(Paragraph::new(label), row);
-        }
+
         let start = total.saturating_sub(height + self.scroll);
         self.at_top = start == 0 && !msgs.is_empty();
         for (r, key) in &placed {
@@ -7448,6 +7612,20 @@ impl App {
             })
             .collect();
         f.render_widget(Paragraph::new(lines), inner);
+        if self.scroll > 0 && inner.height > 1 && inner.width > 4 {
+            let key = if self.focus == Focus::Messages {
+                "End"
+            } else {
+                "PgDn"
+            };
+            let label = Line::from(vec![
+                chrome::warn_pill(&format!("↓ newer messages · {key}")),
+                Span::raw(" "),
+            ])
+            .right_aligned();
+            let row = Rect::new(inner.x, inner.bottom() - 1, inner.width, 1);
+            f.render_widget(Paragraph::new(label), row);
+        }
         for (r, off, from) in head_avatars {
             if (start..start + height).contains(&r) {
                 let at = Position::new(inner.x + off, inner.y + (r - start) as u16);
@@ -7520,39 +7698,77 @@ impl App {
 
     fn draw_input(&mut self, f: &mut Frame, area: Rect) {
         self.hit.input = area;
-        let title = match (&self.replying, &self.open) {
+        if area.height == 0 || area.width == 0 {
+            return;
+        }
+        let t = theme::t();
+        let focused = self.focus == Focus::Input;
+        let width = area.width as usize;
+        // First row: what the message answers, else a rule (with the line count).
+        let context = match (&self.replying, &self.open) {
             (Some(id), Some(chat)) => {
-                let max = (area.width as usize).saturating_sub(30).max(10);
-                format!(
-                    " ↩ Reply to {} · {} ",
-                    self.quote(chat, id, max),
-                    keymap::with_keys(keymap::Ctx::Compose, keymap::Cmd::Back, "cancel")
-                )
+                let cancel = keymap::with_keys(keymap::Ctx::Compose, keymap::Cmd::Back, "cancel");
+                let max = width.saturating_sub(cancel.width() + 16).max(10);
+                let quote = self.quote(chat, id, max);
+                let used = 13 + quote.width() + cancel.width();
+                Line::from(vec![
+                    Span::styled(" ↩ Reply to ", Style::new().fg(t.accent).bold()),
+                    Span::raw(quote),
+                    Span::raw(" ".repeat(width.saturating_sub(used))),
+                    Span::styled(cancel, theme::muted()),
+                ])
             }
             _ => match self.input.line_count() {
-                1 => " Message ".into(),
-                n => format!(" Message · {n} lines "),
+                1 => chrome::rule("", width),
+                n => chrome::rule(&format!("{n} lines"), width),
             },
         };
-        let mut block = self.block(title, self.focus == Focus::Input);
-        if let Some(badge) = self.receipts_badge() {
-            block = block.title(badge);
+        f.render_widget(Paragraph::new(context), Rect { height: 1, ..area });
+        let field = Rect {
+            y: area.y + 1,
+            height: area.height - 1,
+            ..area
+        };
+        if field.height == 0 {
+            return;
         }
-        let inner = block.inner(area);
-        let (rows, (x, y)) = self.input.view_rows(inner.width as usize, inner.height as usize);
-        let lines: Vec<Line> = rows.into_iter().map(|r| Line::raw(r.to_owned())).collect();
-        f.render_widget(Paragraph::new(lines).block(block), area);
-        if self.focus == Focus::Input
+        let text = Rect {
+            x: field.x + COMPOSER_PROMPT_W,
+            width: composer_text_w(field.width) as u16,
+            ..field
+        };
+        let fill = Style::new().bg(t.surface);
+        let prompt = Style::new().fg(if focused { t.accent } else { t.muted }).bold();
+        let (rows, (x, y)) = self.input.view_rows(text.width as usize, text.height as usize);
+        let empty = self.input.as_str().is_empty();
+        let lines: Vec<Line> = if empty {
+            let to = self.open.as_ref().map(|c| self.name(c)).unwrap_or_default();
+            let placeholder = if to.is_empty() {
+                "Message".to_owned()
+            } else {
+                format!("Message {to}")
+            };
+            vec![Line::from(vec![
+                Span::styled(" › ", prompt),
+                Span::styled(ellipsize(&placeholder, text.width as usize), theme::muted()),
+            ])]
+        } else {
+            rows.into_iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    let lead = if i == 0 { " › " } else { "   " };
+                    Line::from(vec![Span::styled(lead, prompt), Span::raw(r.to_owned())])
+                })
+                .collect()
+        };
+        f.render_widget(Paragraph::new(lines).style(fill), field);
+        if focused
             && self.modal.is_none()
             && self.profile.is_empty()
             && self.viewer.is_none()
-            && inner.width > 0
-            && inner.height > 0
+            && text.width > 0
         {
-            let at = Position::new(
-                inner.x + x.min(inner.width - 1),
-                inner.y + y.min(inner.height - 1),
-            );
+            let at = Position::new(text.x + x.min(text.width - 1), text.y + y.min(text.height - 1));
             f.set_cursor_position(at);
         }
     }
@@ -7989,7 +8205,22 @@ async fn run(
                 }
                 app.pasting = false;
             },
-            Some(ev) = rx.recv() => app.on_event(ev),
+            Some(ev) = rx.recv() => {
+                app.on_event(ev);
+                // Fold in whatever else is already queued (thumbnails,
+                // avatars, history pages arrive in bursts) so the whole
+                // burst costs one frame, not one per event. Bounded so a
+                // flood cannot starve keys.
+                for _ in 0..MAX_EVENT_BATCH {
+                    if app.quit {
+                        break;
+                    }
+                    match rx.try_recv() {
+                        Ok(ev) => app.on_event(ev),
+                        Err(_) => break,
+                    }
+                }
+            }
             _ = tick.tick() => {} // refresh relative timestamps
             // A queued retry is due (run at the top of the loop).
             _ = async {
@@ -8084,6 +8315,8 @@ fn spawn_signal_watch(tx: mpsc::UnboundedSender<AppEvent>) {
 
 /// Events read in one go, at most (a long paste takes several reads).
 const MAX_BATCH: usize = 4096;
+/// App events folded into one frame, at most.
+const MAX_EVENT_BATCH: usize = 256;
 
 /// How long a status message stays at least (see `App::expire_status`).
 const STATUS_KEEP: Duration = Duration::from_secs(8);
@@ -8452,16 +8685,16 @@ async fn migrate_legacy_account(
         return Ok(None);
     }
     // Read the login with every handle closed again before any file moves.
-    let (json, db_read) = (session_path.to_string_lossy().into_owned(), db.clone());
+    let json = session_path.to_string_lossy().into_owned();
     let found = tokio::task::spawn_blocking(move || -> Result<Option<Session>, String> {
-        if db_read.exists() {
-            let (store, protection) =
-                Store::open_protected(&db_read, &SystemKeychain).map_err(|e| e.to_string())?;
-            let sealed = Some(protection.protection.is_sealed());
-            return Ok(find_login(&store, sealed, &json, rune::SessionKeys::system())?.map(|f| f.session));
-        }
-        let store = Store::open_in_memory().map_err(|e| e.to_string())?;
-        Ok(find_login(&store, None, &json, rune::SessionKeys::system())?.map(|f| f.session))
+        let (store, sealed) = if db.exists() {
+            let (store, opened) = Store::open_protected(&db, &SystemKeychain).map_err(|e| e.to_string())?;
+            (store, Some(opened.protection.is_sealed()))
+        } else {
+            (Store::open_in_memory().map_err(|e| e.to_string())?, None)
+        };
+        let found = find_login(&store, sealed, &json, rune::SessionKeys::system())?;
+        Ok(found.map(|f| f.session))
     })
     .await
     .map_err(std::io::Error::other)??;
@@ -9726,7 +9959,7 @@ mod tests {
         assert_eq!(a.list_rows(), vec![ListRow::Chat(1)], "the list stays filtered");
         assert!(screen(&mut a).contains("bra"));
         // Back in the list: in the search field again, the query as it was.
-        key(&mut a, KeyCode::Tab);
+        key(&mut a, KeyCode::BackTab);
         assert_eq!(a.key_context(), keymap::Ctx::ChatSearch);
         type_text(&mut a, "v");
         assert_eq!(a.chat_query, "brav");
@@ -9928,8 +10161,8 @@ mod tests {
         let shown = screen(&mut a);
         assert_eq!(
             shown.matches("◌ receipts off").count(),
-            2,
-            "chat list and message line: {shown}"
+            1,
+            "the status line: {shown}"
         );
         a.focus = Focus::Input;
         key_with_modifiers(&mut a, KeyCode::Char('r'), KeyModifiers::CONTROL);
@@ -11313,10 +11546,9 @@ mod tests {
         a.prefs.read_receipts = true;
         let s = screen(&mut a);
         assert!(s.contains("Chats · 1 unread") && s.contains("▲ 1 unread"), "{s}");
-        // Receipts off (the badge takes the space): " Chats " is never covered.
-        a.no_read_receipts_flag = true;
-        let s = screen(&mut a);
-        assert!(s.contains("╭ Chats ") && s.contains('▲'), "{s}");
+        // A narrow list shortens the label, never the title.
+        let s = screen_at(&mut a, 64, 30);
+        assert!(s.contains("Chats · 1 unread") && s.contains("▲ 1 "), "{s}");
     }
 
     #[test]
@@ -11521,7 +11753,8 @@ mod tests {
             .collect();
         a.messages.insert("Ua".into(), msgs);
         a.open = Some("Ua".into());
-        let backend = ratatui::backend::TestBackend::new(100, 20);
+        // Room for about as many messages as there are slots.
+        let backend = ratatui::backend::TestBackend::new(100, 10);
         let mut term = ratatui::Terminal::new(backend).unwrap();
         term.draw(|f| a.draw(f)).unwrap();
         a.start_media();
@@ -11562,8 +11795,8 @@ mod tests {
         term.draw(|f| a.draw(f)).unwrap();
         let (y0, _, i) = a.hit.msgs[0];
         let r = a.hit.conv;
-        // Row 0 is the sender's name (opens their profile), row 2 the text.
-        click(&mut a, r.x + 3, y0 + 2);
+        // Our own messages have no name row: the first row is the text.
+        click(&mut a, r.x + 3, y0);
         assert_eq!((a.focus, a.sel), (Focus::Messages, Some(i)));
         let r = a.hit.input;
         click(&mut a, r.x + 3, r.y + 1);
@@ -11579,40 +11812,73 @@ mod tests {
 
     #[test]
     fn bubbles_wrap_and_align() {
-        let b = bubble("hello world", 11, false, Style::new(), Style::new());
+        let b = bubble("hello world", 8, false, &Look::default());
         let text: Vec<String> = b.iter().map(|(l, _)| l.to_string()).collect();
-        assert_eq!(text, [" ╭───────╮", " │ hello │", " │ world │", " ╰───────╯"]);
-        let b = bubble("日本", 20, true, Style::new(), Style::new());
-        assert_eq!(b[1].0.to_string(), "│ 日本 │ ");
-        assert_eq!(b[1].0.alignment, Some(ratatui::layout::Alignment::Right));
+        assert_eq!(text, ["  hello ", "  world "]);
+        let look = Look {
+            meta: vec![Span::raw("12:30")],
+            ..Look::default()
+        };
+        let b = bubble("日本", 20, true, &look);
+        assert_eq!(b[0].0.to_string(), "12:30  日本  ");
+        assert_eq!(b[0].0.alignment, Some(ratatui::layout::Alignment::Right));
+        // Others' meta follows their last row; the selection is a bar in the margin.
+        let look = Look {
+            marker: Some(Style::new()),
+            ..look
+        };
+        let b = bubble("a b", 4, false, &look);
+        let text: Vec<String> = b.iter().map(|(l, _)| l.to_string()).collect();
+        assert_eq!(text, ["▌ a ", "▌ b  12:30"]);
+        assert_eq!(bubble("", 10, false, &Look::default()).len(), 1);
     }
 
     #[test]
     fn bubbles_mark_links() {
-        let b = bubble("go https://a.bc/xyz now", 14, false, Style::new(), Style::new());
+        let b = bubble("go https://a.bc/xyz now", 13, false, &Look::default());
         let text: Vec<String> = b.iter().map(|(l, _)| l.to_string()).collect();
-        assert_eq!(
-            &text[1..4],
-            [" │ go         │", " │ https://a. │", " │ bc/xyz now │"]
-        );
+        assert_eq!(text, ["  go         ", "  https://a. ", "  bc/xyz now "]);
         // The link wraps across rows; every piece opens the whole URL, and
         // "now" after it on the same row is not part of it.
         let url = "https://a.bc/xyz".to_owned();
-        assert!(b[1].1.is_empty());
+        assert!(b[0].1.is_empty());
         assert_eq!(
-            b[2].1,
+            b[1].1,
             [LinkSpan {
-                off: 3,
+                off: 2,
                 w: 10,
                 url: url.clone()
             }]
         );
-        assert_eq!(b[3].1, [LinkSpan { off: 3, w: 6, url }]);
+        assert_eq!(
+            b[2].1,
+            [LinkSpan {
+                off: 2,
+                w: 6,
+                url: url.clone()
+            }]
+        );
+        // Ours: offsets count the meta before the last row.
+        let look = Look {
+            meta: vec![Span::raw("09:00")],
+            ..Look::default()
+        };
+        let b = bubble("https://a.bc", 40, true, &look);
+        assert_eq!(
+            b[0].1,
+            [LinkSpan {
+                off: 7,
+                w: 12,
+                url: "https://a.bc".into()
+            }]
+        );
     }
 
     #[tokio::test]
     async fn profile_from_name_and_title() {
         let mut a = app();
+        // Only others' messages carry a name.
+        a.messages.get_mut("Ua").unwrap()[0].from = "Ub".into();
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
         key(&mut a, KeyCode::Down);
         key(&mut a, KeyCode::Enter);
@@ -13578,9 +13844,9 @@ mod tests {
             })
             .collect();
         a.messages.insert("Ua".into(), long);
-        assert!(!screen(&mut a).contains("newer messages below"));
+        assert!(!screen(&mut a).contains("newer messages"));
         a.scroll = 10;
-        assert!(screen(&mut a).contains("newer messages below · PgDn"));
+        assert!(screen(&mut a).contains("newer messages · PgDn"));
     }
 
     #[tokio::test]
@@ -13652,8 +13918,11 @@ mod tests {
         a.on_paste("a\nb ");
         assert_eq!(a.input, "a\nb > ell");
         let screen = screen(&mut a);
-        assert!(screen.contains("Message · 2 lines"), "{screen}");
-        assert!(screen.contains("│a ") && screen.contains("│b > ell"), "{screen}");
+        assert!(screen.contains("2 lines ─"), "{screen}");
+        assert!(
+            screen.contains(" › a ") && screen.contains("   b > ell"),
+            "{screen}"
+        );
         // Home goes to the start of the cursor's line; Backspace there joins lines.
         key(&mut a, KeyCode::Home);
         key(&mut a, KeyCode::Backspace);
@@ -13679,8 +13948,8 @@ mod tests {
         type_text(&mut a, "/mute");
         assert_eq!(a.input, "hi\nthere\n\n/mute");
         let shown = screen(&mut a);
-        assert!(shown.contains("Message · 4 lines"), "{shown}");
-        assert!(shown.contains("│there "), "the composer grew: {shown}");
+        assert!(shown.contains("4 lines ─"), "{shown}");
+        assert!(shown.contains("   there "), "the composer grew: {shown}");
         // ↑ walks up the lines, and only above the first selects messages.
         for _ in 0..3 {
             key(&mut a, KeyCode::Up);
@@ -14386,10 +14655,33 @@ mod tests {
         let mut a = app();
         a.open_chat("Ua".into());
         a.focus = Focus::Chats;
-        key_with_modifiers(&mut a, KeyCode::BackTab, KeyModifiers::SHIFT);
-        assert_eq!(a.focus, Focus::Input);
-        key_with_modifiers(&mut a, KeyCode::BackTab, KeyModifiers::SHIFT);
+        // Shift-Tab goes the other way round: list, messages, message line.
+        for (mods, want) in [
+            (KeyModifiers::SHIFT, Focus::Messages),
+            (KeyModifiers::NONE, Focus::Input),
+            (KeyModifiers::SHIFT, Focus::Chats),
+        ] {
+            key_with_modifiers(&mut a, KeyCode::BackTab, mods);
+            assert_eq!(a.focus, want);
+        }
+        assert_eq!(a.sel, Some(2), "the newest message is selected");
+    }
+
+    #[test]
+    fn tab_visits_the_list_the_message_line_and_the_messages() {
+        let mut a = app();
+        a.open_chat("Ua".into());
+        a.focus = Focus::Chats;
+        for want in [Focus::Input, Focus::Messages, Focus::Chats, Focus::Input] {
+            key(&mut a, KeyCode::Tab);
+            assert_eq!(a.focus, want);
+        }
+        // A chat with no messages has no stop between the message line and the list.
+        a.messages.insert("Ua".into(), Vec::new());
+        key(&mut a, KeyCode::Tab);
         assert_eq!(a.focus, Focus::Chats);
+        key(&mut a, KeyCode::BackTab);
+        assert_eq!(a.focus, Focus::Input);
     }
 
     #[tokio::test]

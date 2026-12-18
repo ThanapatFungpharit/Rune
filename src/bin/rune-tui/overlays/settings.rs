@@ -287,7 +287,8 @@ impl App {
             && !matches!(self.server_settings, Some(Load::Ready(_)) | Some(Load::Loading))
         {
             self.server_settings = Some(Load::Loading);
-            tokio::spawn(async move {
+            let (report, lost) = (tx.clone(), AppEvent::ServerSettings(Err(guard::LOST.into())));
+            guard::spawn(report, lost, async move {
                 let attrs: Vec<i64> = SERVER_TOGGLES.iter().map(|t| t.0).collect();
                 let res = client
                     .settings_attributes(&attrs)
@@ -297,7 +298,8 @@ impl App {
             });
         } else if tab == Tab::Account && self.my_profile.is_none() {
             self.my_profile = Some(Load::Loading);
-            tokio::spawn(async move {
+            let (report, lost) = (tx.clone(), AppEvent::MyProfile(Err(guard::LOST.into())));
+            guard::spawn(report, lost, async move {
                 let res = client.profile().await.map_err(|e| e.to_string());
                 let _ = tx.send(AppEvent::MyProfile(res));
             });
@@ -764,15 +766,8 @@ impl App {
 
     pub fn draw_settings(&mut self, f: &mut Frame, area: Rect, s: &mut SettingsPage, hint: String) {
         let r = modal::popup(area, 80, 18);
-        crate::picture::cover(f, r);
         self.hit.modal = Some(r);
-        let block = Block::bordered()
-            .border_type(BorderType::Rounded)
-            .border_style(Style::new().fg(theme::t().accent))
-            .title(Span::styled(" ⚙ Settings ", Style::new().bold()))
-            .title_bottom(frame_hint(&hint, r));
-        let inner = block.inner(r);
-        f.render_widget(block, r);
+        let inner = crate::chrome::overlay(f, r, "⚙ Settings", &hint);
         let [tabs, _, body] =
             Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Min(1)]).areas(inner);
         let mut spans = Vec::new();

@@ -1978,16 +1978,8 @@ impl App {
     // -- drawing ------------------------------------------------------------------------
 
     fn modal_frame(&mut self, f: &mut Frame, area: Rect, title: &str, help: &str) -> Rect {
-        crate::picture::cover(f, area);
         self.hit.modal = Some(area);
-        let block = Block::bordered()
-            .border_type(BorderType::Rounded)
-            .border_style(Style::new().fg(theme::t().accent))
-            .title(Span::styled(title.to_owned(), Style::new().bold()))
-            .title_bottom(frame_hint(help, area));
-        let inner = block.inner(area);
-        f.render_widget(block, area);
-        inner
+        crate::chrome::overlay(f, area, title, help)
     }
 
     fn draw_text_modal(
