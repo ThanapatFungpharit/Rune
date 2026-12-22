@@ -160,12 +160,38 @@ pub struct LinkSpan {
 /// One drawn bubble row and the links on it.
 pub type BubbleRow = (Line<'static>, Vec<LinkSpan>);
 
-/// The stroke every message hangs off, on its sender's side.
-pub const STAVE: &str = "▎";
+/// How a bubble is drawn: its background (and text style), the selection
+/// bar in its outer margin, and what sits beside its last row.
+#[derive(Clone, Default)]
+pub struct Look {
+    /// The bubble's background and text style.
+    pub fill: Style,
+    /// The selection: a bar of this style in the outer margin.
+    pub marker: Option<Style>,
+    /// Time and read marks, beside the last row on the inner side.
+    pub meta: Vec<Span<'static>>,
+}
 
-/// Columns of a bubble's text: its width less stave and padding.
+impl Look {
+    pub fn meta_w(&self) -> usize {
+        match self.meta.iter().map(Span::width).sum::<usize>() {
+            0 => 0,
+            w => w + 1,
+        }
+    }
+
+    /// The outer margin: the selection bar or a blank column.
+    pub fn margin(&self) -> Span<'static> {
+        match self.marker {
+            Some(style) => Span::styled("▌", style),
+            None => Span::raw(" "),
+        }
+    }
+}
+
+/// Columns of a bubble's text: its width less padding and outer margin.
 fn bubble_text_width(max_w: usize) -> usize {
-    max_w.saturating_sub(4).max(1)
+    max_w.saturating_sub(3).max(1)
 }
 
 /// How many rows [`bubble`] gives `text`, without laying it out.
@@ -184,26 +210,29 @@ pub fn bubble_height(text: &str, max_w: usize) -> usize {
         .sum()
 }
 
-/// A message: `text` wrapped to at most `max_w` columns (stave and padding
-/// included) beside a stave in the sender's colour, on the left or (ours) the
-/// right, with a one-column margin outside it. `body`'s background fills the
-/// text's block. Web links are underlined and reported per row so clicks can
-/// open them.
-pub fn bubble(text: &str, max_w: usize, right: bool, stave: Style, body: Style) -> Vec<BubbleRow> {
+/// A message bubble: `text` wrapped on a filled background, at most `max_w`
+/// columns wide with its padding and its one-column outer margin, plus the
+/// look's meta beside the last row. Ours (`right`) are right-aligned with
+/// the meta on their left. Web links are underlined and reported per row
+/// (offsets from the row's first column) so clicks can open them.
+pub fn bubble(text: &str, max_w: usize, right: bool, look: &Look) -> Vec<BubbleRow> {
     // Which link (if any) each character of `text` belongs to.
     let ranges = links::find_links(text);
     let flags: Vec<(char, Option<usize>)> = text
         .char_indices()
         .map(|(i, c)| (c, ranges.iter().position(|r| r.contains(&i))))
         .collect();
-    let link_style = body.fg(theme::t().link).underlined();
-    let lines = wrap(text, bubble_text_width(max_w));
+    let fill = look.fill;
+    let link_style = fill.fg(theme::t().link).underlined();
+    let mut lines = wrap(text, bubble_text_width(max_w));
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
     let inner = lines.iter().map(|l| l.width()).max().unwrap_or(0);
-    // Text starts after the padding, and on the left the margin and stave too.
-    let base: u16 = if right { 1 } else { 3 };
+    let last = lines.len() - 1;
     let mut out = Vec::with_capacity(lines.len());
     let mut p = 0;
-    for l in lines {
+    for (n, l) in lines.into_iter().enumerate() {
         // Walk the original text alongside the wrapped line (wrapping only
         // drops spaces and newlines) to recover each character's link.
         let mut runs: Vec<(String, Option<usize>)> = Vec::new();
@@ -218,15 +247,17 @@ pub fn bubble(text: &str, max_w: usize, right: bool, stave: Style, body: Style) 
                 _ => runs.push((c.to_string(), link)),
             }
         }
+        let with_meta = n == last && !look.meta.is_empty();
         let mut spans = Vec::new();
         if !right {
-            // The stave is a quarter column: the fill shows beside it.
-            let stave = body.bg.map_or(stave, |bg| stave.bg(bg));
-            spans.extend([Span::raw(" "), Span::styled(STAVE, stave)]);
+            spans.push(look.margin());
+        } else if with_meta {
+            spans.extend(look.meta.iter().cloned());
+            spans.push(Span::raw(" "));
         }
-        spans.push(Span::styled(" ", body));
+        spans.push(Span::styled(" ", fill));
+        let mut col: u16 = spans.iter().map(|s| s.width() as u16).sum();
         let mut found = Vec::new();
-        let mut col = base;
         for (run, link) in runs {
             let w = run.width() as u16;
             match link {
@@ -238,15 +269,19 @@ pub fn bubble(text: &str, max_w: usize, right: bool, stave: Style, body: Style) 
                     });
                     spans.push(Span::styled(run, link_style));
                 }
-                None => spans.push(Span::styled(run, body)),
+                None => spans.push(Span::styled(run, fill)),
             }
             col += w;
         }
-        spans.push(Span::styled(format!("{} ", " ".repeat(inner - l.width())), body));
+        spans.push(Span::styled(format!("{} ", " ".repeat(inner - l.width())), fill));
         let line = if right {
-            spans.extend([Span::styled(STAVE, stave), Span::raw(" ")]);
+            spans.push(look.margin());
             Line::from(spans).right_aligned()
         } else {
+            if with_meta {
+                spans.push(Span::raw(" "));
+                spans.extend(look.meta.iter().cloned());
+            }
             Line::from(spans)
         };
         out.push((line, found));
@@ -346,19 +381,32 @@ mod tests {
 
     #[test]
     fn bubbles_wrap_and_align() {
-        let b = bubble("hello world", 11, false, Style::new(), Style::new());
+        let b = bubble("hello world", 8, false, &Look::default());
         let text: Vec<String> = b.iter().map(|(l, _)| l.to_string()).collect();
-        assert_eq!(text, [" ▎ hello ", " ▎ world "]);
-        let b = bubble("日本", 20, true, Style::new(), Style::new());
-        assert_eq!(b[0].0.to_string(), " 日本 ▎ ");
+        assert_eq!(text, ["  hello ", "  world "]);
+        let look = Look {
+            meta: vec![Span::raw("12:30")],
+            ..Look::default()
+        };
+        let b = bubble("日本", 20, true, &look);
+        assert_eq!(b[0].0.to_string(), "12:30  日本  ");
         assert_eq!(b[0].0.alignment, Some(ratatui::layout::Alignment::Right));
+        // Others' meta follows their last row; the selection is a bar in the margin.
+        let look = Look {
+            marker: Some(Style::new()),
+            ..look
+        };
+        let b = bubble("a b", 4, false, &look);
+        let text: Vec<String> = b.iter().map(|(l, _)| l.to_string()).collect();
+        assert_eq!(text, ["▌ a ", "▌ b  12:30"]);
+        assert_eq!(bubble("", 10, false, &Look::default()).len(), 1);
     }
 
     #[test]
     fn bubbles_mark_links() {
-        let b = bubble("go https://a.bc/xyz now", 14, false, Style::new(), Style::new());
+        let b = bubble("go https://a.bc/xyz now", 13, false, &Look::default());
         let text: Vec<String> = b.iter().map(|(l, _)| l.to_string()).collect();
-        assert_eq!(text, [" ▎ go         ", " ▎ https://a. ", " ▎ bc/xyz now "]);
+        assert_eq!(text, ["  go         ", "  https://a. ", "  bc/xyz now "]);
         // The link wraps across rows; every piece opens the whole URL, and
         // "now" after it on the same row is not part of it.
         let url = "https://a.bc/xyz".to_owned();
@@ -366,12 +414,33 @@ mod tests {
         assert_eq!(
             b[1].1,
             [LinkSpan {
-                off: 3,
+                off: 2,
                 w: 10,
                 url: url.clone()
             }]
         );
-        assert_eq!(b[2].1, [LinkSpan { off: 3, w: 6, url }]);
+        assert_eq!(
+            b[2].1,
+            [LinkSpan {
+                off: 2,
+                w: 6,
+                url: url.clone()
+            }]
+        );
+        // Ours: offsets count the meta before the last row.
+        let look = Look {
+            meta: vec![Span::raw("09:00")],
+            ..Look::default()
+        };
+        let b = bubble("https://a.bc", 40, true, &look);
+        assert_eq!(
+            b[0].1,
+            [LinkSpan {
+                off: 7,
+                w: 12,
+                url: "https://a.bc".into()
+            }]
+        );
     }
 
     #[test]
@@ -396,7 +465,7 @@ mod tests {
             "see https://example.com/a/long/path?with=query now",
         ] {
             for max_w in 0..50 {
-                let rows = bubble(text, max_w, false, Style::new(), Style::new()).len();
+                let rows = bubble(text, max_w, false, &Look::default()).len();
                 assert_eq!(bubble_height(text, max_w), rows, "{text:?} at {max_w}");
             }
         }

@@ -20,7 +20,11 @@ pub fn spawn_contacts(client: Client, tx: mpsc::UnboundedSender<AppEvent>, store
     if fresh && !force {
         return;
     }
-    tokio::spawn(async move {
+    let (report, lost) = (
+        tx.clone(),
+        AppEvent::Failed(Job::Contacts, format!("friend list failed: {}", guard::LOST)),
+    );
+    guard::spawn(report, lost, async move {
         let res = async {
             let ids = client.contact_ids().await?;
             client.contacts(&ids).await

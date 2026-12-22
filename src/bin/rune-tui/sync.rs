@@ -63,7 +63,11 @@ pub async fn parse_boxes(client: &Client, boxes: &serde_json::Value) -> Vec<Chat
 /// Fetch the chat list (`getMessageBoxes`): unread counts and newest
 /// messages, then invitations and names.
 pub fn spawn_chat_list(client: Client, tx: mpsc::UnboundedSender<AppEvent>) {
-    tokio::spawn(async move {
+    let (report, lost) = (
+        tx.clone(),
+        AppEvent::Failed(Job::ChatList, format!("chat list failed: {}", guard::LOST)),
+    );
+    guard::spawn(report, lost, async move {
         let boxes = match client.message_boxes(100).await {
             Ok(v) => v,
             Err(e) => {
@@ -81,7 +85,11 @@ pub fn spawn_chat_list(client: Client, tx: mpsc::UnboundedSender<AppEvent>) {
 /// The operation stream, resuming at `from` (the stored position) so events
 /// that happened while rune was closed are replayed first.
 pub fn spawn_stream(client: Client, tx: mpsc::UnboundedSender<AppEvent>, from: Option<i64>) {
-    tokio::spawn(async move {
+    let (report, lost) = (
+        tx.clone(),
+        AppEvent::Failed(Job::Stream, format!("event stream stopped: {}", guard::LOST)),
+    );
+    guard::spawn(report, lost, async move {
         // First run: start from now, and remember that, so the next start
         // replays whatever happens after this point even if nothing happens now.
         let from = match from {
@@ -153,7 +161,24 @@ impl App {
                 if self.typing.get(&chat).is_some_and(|(who, _)| *who == m.from) {
                     self.typing.remove(&chat);
                 }
-                if let Some(ui) = to_ui(m, op.e2ee_error.as_ref().map(|e| e.detail.as_str())) {
+                // A re-delivered copy (replay, full sync, fetch) may decrypt now
+                // where it could not before: show what just opened, else the
+                // store's best copy, never a sealed/error one over a decrypted
+                // message.
+                let err = op.e2ee_error.as_ref().map(|e| e.detail.as_str());
+                let ui = if !fresh && !m.is_e2ee() && err.is_none() {
+                    to_ui(m, None)
+                } else if fresh {
+                    to_ui(m, err)
+                } else {
+                    self.store
+                        .message(&m.id)
+                        .ok()
+                        .flatten()
+                        .and_then(|sm| stored_to_ui(&sm))
+                        .or_else(|| to_ui(m, err))
+                };
+                if let Some(ui) = ui {
                     let mine = m.from == self.me;
                     let new = self
                         .messages
@@ -196,6 +221,14 @@ impl App {
                         }
                     }
                     self.persist_chat(&chat);
+                }
+                match &op.e2ee_error {
+                    // A key that cannot arrive in this run would only be
+                    // retried forever; the next start/login tries once more.
+                    Some(f) if retryable_kind(Some(&f.kind)) => self.retry_decryption(&chat),
+                    Some(_) => {}
+                    // This message opened: a key may have arrived for older ones.
+                    None => self.key_maybe_available(&chat),
                 }
             }
             OpEvent::Read {
@@ -355,45 +388,76 @@ impl App {
         let preview = msg.text.clone();
         let time = msg.time;
         let id = (!msg.id.is_empty()).then(|| msg.id.clone());
+        // A copy delivered again replaces the one shown in place (a later
+        // decryption, fresher reactions), never adding a second row or a
+        // second unread count. Pictures fetched for the old copy are dropped
+        // when its media changed (a sealed image that opened).
+        let mut fresh = true;
+        let mut update_chat = true;
+        let mut drop_media = None;
         match self.messages.get_mut(chat) {
-            Some(list) => {
-                if list.iter().any(|m| m.id == msg.id && !msg.id.is_empty()) {
-                    return;
+            Some(list) => match list.iter().position(|m| !msg.id.is_empty() && m.id == msg.id) {
+                Some(pos) => {
+                    // Nothing new (a replay of a stored message): no repaint,
+                    // no chat-list sort.
+                    if list[pos] == msg {
+                        return;
+                    }
+                    if list[pos].raw != msg.raw {
+                        drop_media = id.clone();
+                    }
+                    list[pos] = msg;
+                    fresh = false;
                 }
-                list.push(msg);
-            }
+                None => list.push(msg),
+            },
             None => {
                 // No list to deduplicate against: a message no newer than the
-                // chat's newest is not news (e.g. replayed).
+                // chat's newest is not news (e.g. replayed). If it is that
+                // newest message, it may still replace a stale preview.
                 let known = self
                     .chats
                     .iter()
                     .find(|c| c.mid == chat)
-                    .and_then(|c| c.last_id.as_deref());
-                if let (Some(id), Some(newest)) = (id.as_deref(), known)
+                    .and_then(|c| c.last_id.clone());
+                if let (Some(id), Some(newest)) = (id.as_deref(), known.as_deref())
                     && message_id_cmp(id, newest).is_le()
                 {
-                    return;
+                    fresh = false;
+                    update_chat = id == newest;
                 }
                 // The open chat is fetching its history (nothing was stored):
                 // show the message now, the history merges in when it lands.
-                if self.open.as_deref() == Some(chat) {
+                if update_chat && self.open.as_deref() == Some(chat) {
                     self.messages.insert(chat.to_owned(), vec![msg]);
                 }
             }
         }
+        if let Some(id) = drop_media {
+            self.thumbs.remove(&id);
+            self.full.remove(&id);
+            self.full_lru.retain(|x| x != &id);
+            self.pending.remove(&id);
+            self.qr.remove(&id);
+        }
+        if !update_chat {
+            return;
+        }
         let selected = self.selected_mid();
         // The open chat counts too while receipts are off: nothing there is marked read.
-        let counted = unread && (self.open.as_deref() != Some(chat) || !self.read_receipts());
+        let counted = fresh && unread && (self.open.as_deref() != Some(chat) || !self.read_receipts());
         match self.chats.iter_mut().find(|c| c.mid == chat) {
             Some(c) => {
-                if time >= c.last_time {
+                let newest = id
+                    .as_deref()
+                    .is_none_or(|id| c.last_id.as_deref().is_none_or(|l| message_id_cmp(id, l).is_ge()));
+                if time > c.last_time || (time == c.last_time && newest) {
                     c.preview = preview;
                     c.last_time = time;
                     c.last_id = id.or(c.last_id.take());
                 }
                 if counted {
-                    c.unread += 1;
+                    c.unread = c.unread.saturating_add(1);
                 }
             }
             None => {
@@ -459,6 +523,9 @@ impl App {
             }
             self.persist_chat(&s.mid);
         }
+        // The merge replaces stored rows with the server's last messages;
+        // history already here is the better summary of the same message.
+        self.previews_from_store();
         self.sort_chats(selected);
         let visible_len = self.list_rows().len();
         if self.list.selected().is_none() && visible_len > 0 {

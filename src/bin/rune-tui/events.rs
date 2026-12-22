@@ -36,11 +36,40 @@ impl App {
         self.retry.failed(job, Instant::now());
     }
 
+    /// A message is still sealed (or failed to decrypt): try its chat's stored
+    /// messages again soon. A pass already running is asked to repeat.
+    pub fn retry_decryption(&mut self, chat: &str) {
+        if self.decrypting.contains(chat) {
+            self.decrypt_again.insert(chat.to_owned());
+        } else {
+            self.retry.ensure(Job::Decrypt(chat.to_owned()), Instant::now());
+        }
+    }
+
+    /// Something happened in `chat` that may carry the missing key (a live
+    /// message opened there): retry its failed messages now if one is waiting.
+    pub fn key_maybe_available(&mut self, chat: &str) {
+        let job = Job::Decrypt(chat.to_owned());
+        if !self.retry.contains(&job) {
+            return;
+        }
+        if self.decrypting.contains(chat) {
+            self.decrypt_again.insert(chat.to_owned());
+        } else {
+            self.retry.hurry(&job, Instant::now());
+        }
+    }
+
     /// A background load failed: say so and queue it.
     fn on_failed(&mut self, job: Job, msg: String) {
         if let Job::History(chat) = &job {
             // Still `stale`/`resync`: the next attempt (or opening it again) fetches it.
             self.loading.remove(chat);
+        }
+        if let Job::Decrypt(chat) = &job {
+            // The pass is over (it could not even read the store); let the
+            // queued retry start a new one instead of thinking one runs.
+            self.decrypting.remove(chat);
         }
         let wait = self.retry.failed(job, Instant::now());
         self.status = format!("{msg} — retrying in {}s", wait.as_secs().max(1));
@@ -59,7 +88,11 @@ impl App {
                 Job::ChatList => spawn_chat_list(self.client.clone(), self.tx.clone()),
                 Job::Invitations => {
                     let (client, tx) = (self.client.clone(), self.tx.clone());
-                    tokio::spawn(async move { fetch_invitations(&client, &tx).await });
+                    guard::spawn(
+                        tx.clone(),
+                        AppEvent::Failed(Job::Invitations, format!("invitations failed: {}", guard::LOST)),
+                        async move { fetch_invitations(&client, &tx).await },
+                    );
                 }
                 Job::Contacts => {
                     spawn_contacts(self.client.clone(), self.tx.clone(), self.store.clone(), true)
@@ -119,6 +152,14 @@ impl App {
                         self.retry.forget(&Job::Receipt(chat));
                     }
                 }
+                Job::Decrypt(chat) => {
+                    if self.decrypting.insert(chat.clone()) {
+                        spawn_decrypt(self.client.clone(), self.tx.clone(), self.store.clone(), chat);
+                    } else {
+                        // Another pass is running; ask it to look again after.
+                        self.decrypt_again.insert(chat);
+                    }
+                }
                 Job::ServerSettings => {
                     if matches!(&self.modal, Some(Modal::Settings(s)) if s.tab == settings::Tab::Notifications)
                     {
@@ -162,6 +203,11 @@ impl App {
                 self.on_server_chats(server)
             }
             AppEvent::Failed(job, msg) => self.on_failed(job, msg),
+            AppEvent::Panicked => {
+                self.status = "something failed in the background (run with --log for details)".into();
+                // Whatever the failing code wrote to the terminal is painted over.
+                self.needs_clear = true;
+            }
             AppEvent::PluginLoaded(done) => {
                 let fx = self.plugins.loaded(*done);
                 self.apply_plugin_effects(fx);
@@ -188,20 +234,31 @@ impl App {
                 self.loading.remove(&chat);
                 self.stale.remove(&chat);
                 self.resync.remove(&chat);
+                let sealed = msgs.iter().any(|m| m.is_e2ee());
                 self.saved(self.store.put_messages(&chat, &msgs, None));
                 // The store now has everything (stored + fetched + live), in order;
                 // anything shown but not stored (no id yet) stays.
                 let keep = self.messages.get(&chat).map_or(0, Vec::len).max(200);
                 self.reload_from_store(&chat, keep);
+                // The chat-list line follows the history now stored (decrypted,
+                // and worded by this rune).
+                self.preview_from_store(&chat);
+                if sealed {
+                    self.retry_decryption(&chat);
+                }
                 if self.status == "loading…" {
                     self.status.clear();
                 }
             }
             AppEvent::Older(chat, msgs, done) => {
                 self.older_loading.remove(&chat);
+                let sealed = msgs.iter().any(|m| m.is_e2ee());
                 self.saved(self.store.put_messages(&chat, &msgs, None));
                 let ui: Vec<UiMsg> = msgs.iter().filter_map(|m| to_ui(m, None)).collect();
                 let n = self.prepend(&chat, ui);
+                if sealed {
+                    self.retry_decryption(&chat);
+                }
                 if done {
                     // Nothing older on the server (the store was read before asking it).
                     self.no_older.insert(chat);
@@ -211,6 +268,28 @@ impl App {
                 } else {
                     format!("{n} older messages")
                 };
+            }
+            AppEvent::Decrypted(chat, msgs, more) => {
+                self.decrypting.remove(&chat);
+                let mut changed = false;
+                if !msgs.is_empty() {
+                    self.saved(self.store.put_messages(&chat, &msgs, None));
+                }
+                for m in &msgs {
+                    if let Some(ui) = to_ui(m, None) {
+                        self.push_message(&chat, ui, false);
+                        changed = true;
+                    }
+                }
+                if changed {
+                    self.persist_chat(&chat);
+                }
+                let again = self.decrypt_again.remove(&chat);
+                if more || again {
+                    self.retry_later(Job::Decrypt(chat));
+                } else {
+                    self.loaded(&Job::Decrypt(chat));
+                }
             }
             AppEvent::Incoming(op) => {
                 self.loaded(&Job::Stream);
@@ -258,6 +337,8 @@ impl App {
             }
             AppEvent::Status(s) => self.status = s,
             AppEvent::Found(found) => self.on_found(*found),
+            AppEvent::CurrentLocation(request, result) => self.on_current_location(request, result),
+            AppEvent::Geocoded(request, address) => self.on_geocoded(request, address),
             AppEvent::Terminate => self.quit = true,
             AppEvent::Invitations(chats, full) => {
                 if full {
@@ -560,6 +641,130 @@ mod tests {
         assert_eq!(a.status, "history failed: offline — retrying in 2s");
         // Messages already shown stay.
         assert_eq!(a.messages["Ua"].len(), 3);
+    }
+
+    #[test]
+    fn a_failed_decryption_is_retried_and_replaced() {
+        let mut a = app();
+        let mut sealed = sent("10", "Ua", "Ume", "");
+        sealed.text = None;
+        sealed.chunks = Some(vec!["AAAA".into(); 5]);
+        sealed.content_metadata.insert("e2eeVersion".into(), "2".into());
+        let mut failed = op(serde_json::json!({"revision": 1, "type": 26, "message": sealed}));
+        failed.e2ee_error = Some(rune::E2eeFailure {
+            kind: rune::E2eeErrorKind::PeerKeyUnavailable {
+                mid: "Ua".into(),
+                key_id: 7,
+            },
+            detail: "no key yet".into(),
+        });
+        a.on_operation(failed);
+        // Temporary failure: shown as such and kept for another pass, not
+        // written over the sealed original.
+        assert_eq!(
+            a.messages["Ua"].last().unwrap().text,
+            "🔒 [cannot decrypt: no key yet]"
+        );
+        assert!(a.retry.contains(&Job::Decrypt("Ua".into())));
+        let stored = a.store.message("10").unwrap().unwrap();
+        assert!(stored.message.is_e2ee());
+        assert_eq!(stored.e2ee_error.as_deref(), Some("no key yet"));
+
+        // The key arrives: the retry opens it and replaces the error everywhere.
+        let mut opened = sent("10", "Ua", "Ume", "hello");
+        opened.created_time = stored.message.created_time;
+        a.on_event(AppEvent::Decrypted("Ua".into(), vec![opened], false));
+        let shown: Vec<&UiMsg> = a.messages["Ua"].iter().filter(|m| m.id == "10").collect();
+        assert_eq!(shown.len(), 1, "no duplicate row");
+        assert_eq!(shown[0].text, "hello");
+        assert_eq!(a.chats.iter().find(|c| c.mid == "Ua").unwrap().preview, "hello");
+        let stored = a.store.message("10").unwrap().unwrap();
+        assert_eq!(stored.message.text.as_deref(), Some("hello"));
+        assert_eq!(stored.e2ee_error, None);
+        assert!(!a.retry.contains(&Job::Decrypt("Ua".into())));
+    }
+
+    #[test]
+    fn a_failed_replay_never_hides_a_decrypted_message() {
+        let mut a = app();
+        let plain = sent("10", "Ua", "Ume", "already read");
+        a.store.put_message("Ua", &plain, None).unwrap();
+        a.messages
+            .get_mut("Ua")
+            .unwrap()
+            .push(to_ui(&plain, None).unwrap());
+        // A replayed copy is still sealed and its key cannot be fetched now.
+        let mut sealed = plain.clone();
+        sealed.text = None;
+        sealed.chunks = Some(vec!["AAAA".into(); 5]);
+        sealed.content_metadata.insert("e2eeVersion".into(), "2".into());
+        let mut replay = op(serde_json::json!({"revision": 2, "type": 26, "message": sealed}));
+        replay.e2ee_error = Some(rune::E2eeFailure {
+            kind: rune::E2eeErrorKind::PeerKeyUnavailable {
+                mid: "Ua".into(),
+                key_id: 7,
+            },
+            detail: "key retired".into(),
+        });
+        a.on_operation(replay);
+        let shown: Vec<&UiMsg> = a.messages["Ua"].iter().filter(|m| m.id == "10").collect();
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].text, "already read");
+        let stored = a.store.message("10").unwrap().unwrap();
+        assert_eq!(stored.message.text.as_deref(), Some("already read"));
+        assert_eq!(stored.e2ee_error, None);
+    }
+
+    #[test]
+    fn restart_retries_messages_left_sealed() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .upsert_chat(&ChatRow {
+                mid: "Ua".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut sealed = sent("10", "Ua", "Ume", "");
+        sealed.text = None;
+        sealed.chunks = Some(vec!["AAAA".into(); 5]);
+        store.put_message("Ua", &sealed, Some("no key yet")).unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let a = App::new(Client::new(Config::default()).unwrap(), "Ume".into(), tx, store);
+        assert!(a.retry.contains(&Job::Decrypt("Ua".into())));
+    }
+
+    #[test]
+    fn a_permanent_decryption_failure_is_not_retried() {
+        let mut a = app();
+        let mut sealed = sent("10", "Ua", "Ume", "");
+        sealed.text = None;
+        sealed.chunks = Some(vec!["AAAA".into(); 5]);
+        sealed.content_metadata.insert("e2eeVersion".into(), "2".into());
+        let mut bad = op(serde_json::json!({"revision": 1, "type": 26, "message": sealed}));
+        bad.e2ee_error = Some(rune::E2eeFailure {
+            kind: rune::E2eeErrorKind::DecryptionFailed,
+            detail: "Ciphertext MAC is invalid".into(),
+        });
+        a.on_operation(bad);
+        // Shown (the user can see it was refused), but a retry could never help.
+        assert_eq!(
+            a.messages["Ua"].last().unwrap().text,
+            "🔒 [cannot decrypt: Ciphertext MAC is invalid]"
+        );
+        assert!(!a.retry.contains(&Job::Decrypt("Ua".into())));
+    }
+
+    #[test]
+    fn sealed_history_queues_a_decryption_retry() {
+        let mut a = app();
+        let mut sealed = sent("10", "Ua", "Ume", "");
+        sealed.text = None;
+        sealed.chunks = Some(vec!["AAAA".into(); 5]);
+        sealed.content_metadata.insert("e2eeVersion".into(), "2".into());
+        a.on_event(AppEvent::History("Ua".into(), vec![sealed]));
+        assert!(a.retry.contains(&Job::Decrypt("Ua".into())));
+        // The sealed original is kept (history decryption failures are silent).
+        assert!(a.store.message("10").unwrap().unwrap().message.is_e2ee());
     }
 
     #[test]

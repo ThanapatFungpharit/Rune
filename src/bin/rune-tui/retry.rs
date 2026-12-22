@@ -36,6 +36,8 @@ pub enum Job {
     ServerSettings,
     /// A chat's read receipt (see `receipts.rs`).
     Receipt(String),
+    /// Stored messages of a chat still waiting for a decryption key.
+    Decrypt(String),
 }
 
 impl Job {
@@ -83,9 +85,43 @@ impl RetryQueue {
         self.entries.remove(job).is_some()
     }
 
+    /// Queue `job` if it is not known yet, with the same first wait a failure
+    /// gets. An existing schedule (waiting or running) is left alone: a burst
+    /// of failures must not push the next attempt back.
+    pub fn ensure(&mut self, job: Job, now: Instant) -> bool {
+        if self.entries.contains_key(&job) {
+            return false;
+        }
+        self.entries.insert(
+            job,
+            Entry {
+                failures: 0,
+                due: Some(now + FIRST_WAIT),
+            },
+        );
+        true
+    }
+
+    /// Make a waiting job due now (a new operation may have brought the key);
+    /// a running one keeps its run, and `false` is returned.
+    pub fn hurry(&mut self, job: &Job, now: Instant) -> bool {
+        match self.entries.get_mut(job) {
+            Some(e) if e.due.is_some() => {
+                e.due = Some(now);
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Forget a job (its subject went away).
     pub fn forget(&mut self, job: &Job) {
         self.entries.remove(job);
+    }
+
+    /// Is this job waiting to be tried again (or being tried)?
+    pub fn contains(&self, job: &Job) -> bool {
+        self.entries.contains_key(job)
     }
 
     /// The jobs due by `now`, marked as running (not handed out again until
@@ -105,12 +141,6 @@ impl RetryQueue {
     /// When the next job is due.
     pub fn next_due(&self) -> Option<Instant> {
         self.entries.values().filter_map(|e| e.due).min()
-    }
-
-    /// Is this job waiting to be tried again (or being tried)?
-    #[cfg(test)]
-    pub fn contains(&self, job: &Job) -> bool {
-        self.entries.contains_key(job)
     }
 }
 
@@ -155,6 +185,27 @@ mod tests {
         // Never given up: still scheduled, at most `ITEM_MAX_WAIT` apart.
         assert_eq!(*waits.last().unwrap(), ITEM_MAX_WAIT);
         assert_eq!(q.next_due(), Some(t + ITEM_MAX_WAIT));
+    }
+
+    #[test]
+    fn ensure_queues_once_and_hurry_makes_it_due() {
+        let mut q = RetryQueue::default();
+        let t = Instant::now();
+        let job = Job::Decrypt("Cg".into());
+        assert!(q.ensure(job.clone(), t));
+        // A burst does not push the first wait back.
+        assert!(!q.ensure(job.clone(), t + Duration::from_secs(1)));
+        assert!(q.take_due(t).is_empty());
+        assert_eq!(q.take_due(t + FIRST_WAIT), vec![job.clone()]);
+        // Running: hurry keeps its run and reports so.
+        assert!(!q.hurry(&job, t));
+        // Failed, now waiting again: hurry makes it due now (not doubled).
+        q.failed(job.clone(), t);
+        assert!(q.hurry(&job, t));
+        assert_eq!(q.take_due(t), vec![job.clone()]);
+        // Hurrying an unknown job does not create one.
+        assert!(!q.hurry(&Job::Decrypt("Cx".into()), t));
+        assert!(!q.contains(&Job::Decrypt("Cx".into())));
     }
 
     #[test]

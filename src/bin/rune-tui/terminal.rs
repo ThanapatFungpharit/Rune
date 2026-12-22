@@ -8,7 +8,7 @@ async fn run(
     mut terminal: DefaultTerminal,
     mut app: App,
     mut rx: mpsc::UnboundedReceiver<AppEvent>,
-) -> std::io::Result<()> {
+) -> std::io::Result<RunExit> {
     let mut keys = EventStream::new();
     let mut last_burst: Option<Instant> = None;
     let mut tick = tokio::time::interval(Duration::from_secs(30));
@@ -99,16 +99,21 @@ async fn run(
             },
             Some(ev) = rx.recv() => {
                 app.on_event(ev);
-                // Results that came in together (names, pictures, a replayed stream)
-                // are drawn together, but never hold up a frame or a key for long.
+                // Fold in whatever else is already queued (thumbnails,
+                // avatars, history pages arrive in bursts) so the whole
+                // burst costs one frame, not one per event. Bounded in number
+                // and time so a flood cannot starve keys.
                 let started = Instant::now();
-                while !app.quit
-                    && started.elapsed() < EVENT_BATCH
-                    && let Ok(ev) = rx.try_recv()
-                {
-                    app.on_event(ev);
+                for _ in 0..MAX_EVENT_BATCH {
+                    if app.quit || started.elapsed() >= MAX_EVENT_TIME {
+                        break;
+                    }
+                    match rx.try_recv() {
+                        Ok(ev) => app.on_event(ev),
+                        Err(_) => break,
+                    }
                 }
-            },
+            }
             _ = tick.tick() => {} // refresh relative timestamps
             // A queued retry is due (run at the top of the loop).
             _ = async {
@@ -128,7 +133,16 @@ async fn run(
     }
     app.save_open_draft();
     app.plugins.shutdown_all();
-    failure.map_or(Ok(()), Err)
+    if let Some(e) = failure {
+        return Err(e);
+    }
+    Ok(if app.add_account {
+        RunExit::AddAccount
+    } else if let Some(path) = app.next_session {
+        RunExit::Switch(path)
+    } else {
+        RunExit::Quit
+    })
 }
 
 /// SIGTERM (`kill`, a system shutdown) and SIGHUP (the terminal window
@@ -192,11 +206,14 @@ fn spawn_signal_watch(tx: mpsc::UnboundedSender<AppEvent>) {
     drop(tx);
 }
 
-/// How long app events that are already waiting may be handled before the next frame.
-const EVENT_BATCH: Duration = Duration::from_millis(8);
-
 /// Events read in one go, at most (a long paste takes several reads).
 const MAX_BATCH: usize = 4096;
+
+/// App events folded into one frame, at most.
+const MAX_EVENT_BATCH: usize = 256;
+
+/// ... and for how long, so slow ones do not hold up the next frame.
+const MAX_EVENT_TIME: Duration = Duration::from_millis(8);
 
 /// How long a status message stays at least (see `App::expire_status`).
 pub const STATUS_KEEP: Duration = Duration::from_secs(8);
@@ -226,7 +243,7 @@ fn is_paste_burst(batch: &[Option<std::io::Result<TermEvent>>], continued: bool)
     presses > 0 && (continued || presses >= BURST_KEYS)
 }
 
-pub async fn start() -> Result<(), Box<dyn std::error::Error>> {
+pub(crate) async fn start() -> Result<(), Box<dyn std::error::Error>> {
     let opts = match cli::parse(std::env::args().skip(1)) {
         Ok(cli::Command::Run(o)) => o,
         Ok(cli::Command::Help) => {
@@ -259,7 +276,31 @@ pub async fn start() -> Result<(), Box<dyn std::error::Error>> {
         show_missing_wasm(&problem);
         return Err(problem.to_string().into());
     }
-    let session_path = cli::session_path(opts.session.as_deref(), cli::data_home());
+    let accounts_dir = data_dir.as_ref().map(|d| d.join("accounts"));
+    if let Some(accounts) = &accounts_dir
+        && let Err(e) = make_private_dir(accounts)
+    {
+        return Err(format!("cannot create account directory {}: {e}", accounts.display()).into());
+    }
+    if opts.add_account {
+        let accounts = accounts_dir
+            .as_deref()
+            .ok_or("account management requires the rune data directory")?;
+        let path = create_account(accounts).await?;
+        return restart_with_session(&opts, &path);
+    }
+    let mut session_path = if opts.session.is_none() {
+        cli::default_session_path(accounts_dir.as_deref(), cli::data_home())?
+    } else {
+        cli::session_path(opts.session.as_deref(), cli::data_home())
+    };
+    // A login from before accounts moves into its account directory first.
+    if opts.session.is_none()
+        && let Some(accounts) = accounts_dir.as_deref()
+        && let Some(moved) = migrate_legacy_account(accounts, &session_path, opts.db.is_none()).await?
+    {
+        session_path = moved;
+    }
     let path = session_path.to_string_lossy().into_owned();
     // What start-up did to protect the files holding secrets (and what it could
     // not use of the user's theme), for the status line.
@@ -348,6 +389,11 @@ pub async fn start() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     let client = session.into_client(Config::default())?;
+    if let Some(accounts) = accounts_dir.as_deref()
+        && session_path.parent().and_then(Path::parent) == Some(accounts)
+    {
+        cli::save_active_account(accounts, &session_path)?;
+    }
     let (tx, rx) = mpsc::unbounded_channel();
     spawn_signal_watch(tx.clone());
     // Persist refreshed tokens; a failure is shown, since the next start
@@ -445,15 +491,14 @@ pub async fn start() -> Result<(), Box<dyn std::error::Error>> {
     keymap::set_lone_modifiers(keyboard_enhancement);
     let mouse = opts.mouse && crossterm::execute!(std::io::stdout(), EnableMouseCapture).is_ok();
     let _ = crossterm::execute!(std::io::stdout(), EnableBracketedPaste, EnableFocusChange);
-    // ratatui's panic hook restores raw mode and the screen; switch the
-    // extra modes off too, or a panic leaves the shell receiving mouse codes.
-    let restore_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        disable_terminal_modes(keyboard_enhancement, mouse);
-        restore_hook(info);
-    }));
+    // A panic must not leave the shell receiving mouse codes.
+    guard::install_panic_hook(tx.clone(), move || {
+        disable_terminal_modes(keyboard_enhancement, mouse)
+    });
     let plugin_dir = opts.plugins.clone().or_else(plugins::default_dir);
     let mut app = App::new(client, me, tx, store.clone());
+    app.accounts_dir = accounts_dir.clone();
+    app.session_path = Some(session_path);
     app.plugins = plugins::Plugins::new(store, plugin_dir, opts.no_plugins, keymap::CORE_COMMANDS);
     app.start_plugins();
     app.no_read_receipts_flag = !opts.read_receipts;
@@ -485,7 +530,11 @@ pub async fn start() -> Result<(), Box<dyn std::error::Error>> {
     let result = run(terminal, app, rx).await;
     disable_terminal_modes(keyboard_enhancement, mouse);
     ratatui::restore();
-    Ok(result?)
+    match result? {
+        RunExit::Quit => Ok(()),
+        RunExit::Switch(path) => restart_with_session(&opts, &path),
+        RunExit::AddAccount => restart_for_add(&opts),
+    }
 }
 
 /// Send `tracing` output (the library's and ours) to `path`, appending,

@@ -421,23 +421,13 @@ impl App {
         let entries = section.entries();
         p.sel = p.sel.min(entries.len().saturating_sub(1));
         let r = modal::popup(area, 80, entries.len() as u16 + 6);
-        crate::picture::cover(f, r);
         self.hit.modal = Some(r);
         let hint = match &p.state {
             State::Browse => hint,
             State::Capture { .. } => " press the new key · Esc cancel ".into(),
             State::Conflict { .. } => " Enter/y move it · Esc/n keep it ".into(),
         };
-        let block = Block::bordered()
-            .border_type(BorderType::Rounded)
-            .border_style(Style::new().fg(theme::t().accent))
-            .title(Span::styled(
-                format!(" ⌨ Shortcuts › {} ", section.title),
-                Style::new().bold(),
-            ))
-            .title_bottom(frame_hint(&hint, r));
-        let inner = block.inner(r);
-        f.render_widget(block, r);
+        let inner = crate::chrome::overlay(f, r, &format!("⌨ Shortcuts › {}", section.title), &hint);
         let [body, _, note_area] =
             Layout::vertical([Constraint::Min(1), Constraint::Length(1), Constraint::Length(2)]).areas(inner);
         let t = theme::t();

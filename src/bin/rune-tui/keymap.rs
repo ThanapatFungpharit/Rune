@@ -172,6 +172,7 @@ pub enum Cmd {
     Search,
     Toggle,
     SwitchFocus,
+    SwitchFocusBack,
     // Text editing.
     CursorLeft,
     CursorRight,
@@ -194,6 +195,7 @@ pub enum Cmd {
     ChatMenu,
     ChatProfile,
     ReadReceipts,
+    CurrentLocation,
     // On the selected chat / message / media.
     Menu,
     Profile,
@@ -243,6 +245,7 @@ impl Cmd {
             Cmd::Search => "search",
             Cmd::Toggle => "toggle",
             Cmd::SwitchFocus => "switch-focus",
+            Cmd::SwitchFocusBack => "switch-focus-back",
             Cmd::CursorLeft => "cursor-left",
             Cmd::CursorRight => "cursor-right",
             Cmd::LineStart => "line-start",
@@ -263,6 +266,7 @@ impl Cmd {
             Cmd::ChatMenu => "chat-menu",
             Cmd::ChatProfile => "chat-profile",
             Cmd::ReadReceipts => "read-receipts",
+            Cmd::CurrentLocation => "current-location",
             Cmd::Menu => "menu",
             Cmd::Profile => "profile",
             Cmd::NewGroup => "new-group",
@@ -421,7 +425,8 @@ static CHAT_LIST: &[Binding] = &[
     binding!(Cmd::Home, "first chat", false; key(Home)),
     binding!(Cmd::End, "last chat", false; key(End)),
     binding!(Cmd::Confirm, "open (invitations: join or decline)", true; key(Enter), key(Right)),
-    binding!(Cmd::SwitchFocus, "go to the open chat", false; key(Tab), key(BackTab)),
+    binding!(Cmd::SwitchFocus, "go to the message line", false; key(Tab)),
+    binding!(Cmd::SwitchFocusBack, "go to the messages", false; key(BackTab)),
     binding!(Cmd::Search, "search chats and friends", true; ch('/')),
     binding!(Cmd::Menu, "chat menu", true; ch('m')),
     binding!(Cmd::Profile, "profile", true; ch('p')),
@@ -438,7 +443,8 @@ static CHAT_SEARCH: &[Binding] = &[
     binding!(Cmd::Down, "next match (at the end: search older chats)", false; key(Down)),
     binding!(Cmd::PageUp, "page up", false; key(PageUp)),
     binding!(Cmd::PageDown, "page down", false; key(PageDown)),
-    binding!(Cmd::SwitchFocus, "go to the open chat (the search stays until Esc)", false; key(Tab), key(BackTab)),
+    binding!(Cmd::SwitchFocus, "go to the message line (the search stays until Esc)", false; key(Tab)),
+    binding!(Cmd::SwitchFocusBack, "go to the messages (the search stays until Esc)", false; key(BackTab)),
 ];
 
 static COMPOSE: &[Binding] = &[
@@ -451,7 +457,8 @@ static COMPOSE: &[Binding] = &[
     binding!(Cmd::Down, "next line", false; key(Down)),
     binding!(Cmd::PageUp, "scroll up", false; key(PageUp)),
     binding!(Cmd::PageDown, "scroll down", false; key(PageDown)),
-    binding!(Cmd::SwitchFocus, "go to the chat list", false; key(Tab), key(BackTab)),
+    binding!(Cmd::SwitchFocus, "go to the messages", false; key(Tab)),
+    binding!(Cmd::SwitchFocusBack, "go to the chat list", false; key(BackTab)),
 ];
 
 static MESSAGES: &[Binding] = &[
@@ -463,7 +470,8 @@ static MESSAGES: &[Binding] = &[
     binding!(Cmd::PageDown, "scroll down", false; key(PageDown)),
     binding!(Cmd::Home, "oldest loaded message", false; key(Home)),
     binding!(Cmd::End, "newest message", false; key(End)),
-    binding!(Cmd::SwitchFocus, "go to the chat list", false; key(Tab), key(BackTab)),
+    binding!(Cmd::SwitchFocus, "go to the chat list", false; key(Tab)),
+    binding!(Cmd::SwitchFocusBack, "go to the message line", false; key(BackTab)),
     binding!(Cmd::Confirm, "view / play / open the link", true; key(Enter)),
     binding!(Cmd::Reply, "reply", true; ch('r')),
     binding!(Cmd::React, "react", true; ch('e')),
@@ -556,6 +564,7 @@ static FORM: &[Binding] = &[
     binding!(Cmd::Confirm, "next field / submit", true; key(Enter)),
     binding!(Cmd::Down, "next field", true; key(Tab), key(Down)),
     binding!(Cmd::Up, "previous field", false; key(BackTab), key(Up)),
+    binding!(Cmd::CurrentLocation, "use current location", true; ctrl('l')),
 ];
 
 static PICK: &[Binding] = &[
@@ -2037,7 +2046,7 @@ mod tests {
         // crossterm reports Shift-Tab as BackTab with Shift.
         for mods in [KeyModifiers::NONE, KeyModifiers::SHIFT] {
             let back_tab = event(KeyCode::BackTab, mods);
-            assert_eq!(resolve(Ctx::ChatList, &back_tab), Some(Cmd::SwitchFocus));
+            assert_eq!(resolve(Ctx::ChatList, &back_tab), Some(Cmd::SwitchFocusBack));
             assert_eq!(resolve(Ctx::Settings, &back_tab), Some(Cmd::PrevTab));
             assert_eq!(resolve(Ctx::Form, &back_tab), Some(Cmd::Up));
             assert_eq!(resolve(Ctx::Stickers, &back_tab), Some(Cmd::PrevTab));

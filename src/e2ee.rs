@@ -20,6 +20,7 @@
 //! * **plaintext** — compact JSON `{text, location, REPLACE}`.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::PoisonError;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -326,7 +327,7 @@ fn b64(s: &str) -> Result<Vec<u8>> {
 
 impl Client {
     fn e2ee(&self) -> std::sync::MutexGuard<'_, E2eeState> {
-        self.e2ee.lock().unwrap()
+        self.e2ee.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Load Letter Sealing private keys (from [`LoginResult::e2ee_keys`](crate::LoginResult)

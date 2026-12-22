@@ -502,20 +502,13 @@ impl App {
 
     pub fn draw_attach(&mut self, f: &mut Frame, area: Rect, a: &mut Attach, hint: String) {
         let r = modal::popup(area, 110, area.height.saturating_sub(2).max(12));
-        crate::picture::cover(f, r);
         self.hit.modal = Some(r);
         let title = match &self.open {
             _ if a.cover => " 🏞 New profile cover ".into(),
             Some(chat) => format!(" 📎 Send to {} ", self.name(chat)),
             None => " 📎 Send ".into(),
         };
-        let block = Block::bordered()
-            .border_type(BorderType::Rounded)
-            .border_style(Style::new().fg(theme::t().accent))
-            .title(Span::styled(title, Style::new().bold()))
-            .title_bottom(frame_hint(&hint, r));
-        let inner = block.inner(r);
-        f.render_widget(block, r);
+        let inner = crate::chrome::overlay(f, r, &title, &hint);
         // Side by side when wide enough, else the preview (and send dialog) under the list.
         let [list_area, preview_area] = if inner.width < crate::layout::SIDE_BY_SIDE_MIN_W {
             Layout::vertical([Constraint::Percentage(50), Constraint::Percentage(50)]).areas(inner)

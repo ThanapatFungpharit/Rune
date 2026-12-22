@@ -185,7 +185,7 @@ updating or uninstalling:
 
 | Path                                   | What                                                    |
 |----------------------------------------|---------------------------------------------------------|
-| `~/.local/share/rune/session.db`       | your login (tokens, Letter Sealing keys), messages, contacts, settings; encrypted, key in the system keychain (`0600`) |
+| `~/.local/share/rune/accounts/<name>/session.db` | that account's login (tokens, Letter Sealing keys), messages, contacts, settings; encrypted, key in the system keychain (`0600`) |
 | `~/.local/share/rune/plugins/`         | plugins                                                 |
 | `~/.config/rune/keys.json`             | your keyboard shortcuts                                 |
 | `~/.config/rune/theme.json`            | your own colours, if you chose the custom theme         |
@@ -193,17 +193,20 @@ updating or uninstalling:
 | `~/.cache/rune/ltsm.compiled`          | `ltsm.wasm` compiled for this machine, for a quick start (safe to delete) |
 
 (`$XDG_DATA_HOME`, `$XDG_CONFIG_HOME` and `$XDG_CACHE_HOME` move them; the
-`rune` folder in the data directory is created owner-only at the first start.) A session path
-given on the command line overrides the default (the store is that path
-with `.db`), and a `./session.json` in the current directory is still used
-while the default does not exist, so setups from before rune could be
-installed keep their login. A `session.json` left by an older version moves
-into `session.db` at the next start and is removed (with `--no-store` the
-login stays in `session.json`).
+`rune` folder in the data directory is created owner-only at the first start.) The
+main menu (`Ctrl-x` › *Accounts*) lists saved accounts, switches between them,
+adds another through QR login, or removes an inactive account and its local
+store after confirmation. A legacy `session.json` and its default store are
+moved into the account directory on first use. A session path given on the
+command line overrides account selection (the store is that path with `.db`);
+a `session.json` left by an older version moves into `session.db` at the next
+start and is removed (with `--no-store` the login stays in `session.json`).
 
-On Windows the same files live in `%LOCALAPPDATA%\rune\` (session, store,
-`plugins\`, `ltsm.wasm`), `%LOCALAPPDATA%\rune\cache\view\` and
-`%APPDATA%\rune\` (`keys.json`, `theme.json`); downloads go to `%USERPROFILE%\Downloads\rune`.
+On Windows account sessions and stores live in
+`%LOCALAPPDATA%\rune\accounts\<name>\`; plugins and `ltsm.wasm` live in
+`%LOCALAPPDATA%\rune\`, and opened media in `%LOCALAPPDATA%\rune\cache\view\`.
+Shortcuts and your own
+colours live in `%APPDATA%\rune\` (`keys.json`, `theme.json`); downloads go to `%USERPROFILE%\Downloads\rune`.
 Windows has no `0600`: the session's key is in Credential Manager, and the
 session file and the store are protected by your profile folder's permissions
 (you, SYSTEM and administrators), so keep them there.
@@ -294,10 +297,10 @@ conversation on the right, an input line at the bottom; new messages arrive
 live from the operation stream. Sealed chats work transparently (decrypt on
 receive, seal on send). Images, video previews and stickers appear as inline
 thumbnails; a viewer shows them full-size, and any media can be saved or opened.
-Every message hangs off a coloured stroke on its sender's side: yours on the
-right with a filled background, everyone else's on the left, word-wrapped to
-three quarters of the pane. Messages one person sends within the same minute
-share a header, and dividers mark where each day starts.
+Text messages sit in shaded bubbles: yours on the right, everyone else's on
+the left, word-wrapped to three quarters of the pane, with the time (and, on
+yours, who has read it) beside each one. Messages a sender sends minutes apart
+form one block under a single name, and a separator marks each new day.
 Pinned chats live in named **pin lists**: each LINE account has its own lists (a `Default` list holds pins made before
 lists existed), one of them is active,
 and each keeps its own order. *Pin lists…* in the main menu (`Ctrl-x`) or
@@ -307,7 +310,7 @@ moves to the top of the pinned section until it is read, then returns to its
 place (several unread pins keep their pin order). Other unread chats (not
 muted ones) likewise sit right under the pins, newest first, until read, then
 drop back to where their last activity puts them. Unread chats scrolled out of
-view are counted on the list's border (`▲ n unread` above, `▼ n unread` below;
+view are counted on the list's header and footer (`▲ n unread` above, `▼ n unread` below;
 click one to jump there), and `u` selects the nearest unread chat. Lists and the
 active choice are stored locally and survive restarts.
 Links are underlined and open in your browser on click (or `Enter` on
@@ -432,7 +435,7 @@ cannot be changed, so a mistake can always be undone.
 |----------------------------------------------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `Ctrl-c`                                                                         | quit                                                                                                                                                            |
 | `?`, `F1`                                                                        | the keys of the current screen                                                                                                                                  |
-| `Ctrl-x`                                                                         | main menu: chat menu, send, find, new group, my profile, pin lists, read receipts, settings, plugins, shortcuts, quit                                           |
+| `Ctrl-x`                                                                         | main menu: chat menu, send, find, new group, my profile, accounts, pin lists, read receipts, settings, plugins, shortcuts, quit                                 |
 | `Ctrl-s`                                                                         | settings: notifications (this computer and LINE's), chats, shortcuts, account, plugins, storage                                                                |
 | `↑` `↓` / `j` `k`, wheel                                                         | move in the chat list / message list                                                                                                                            |
 | `PgUp` `PgDn` (chat list, people picker, settings, a group's members)            | a page up / down                                                                                                                                                |
@@ -446,7 +449,7 @@ cannot be changed, so a mistake can always be undone.
 | `Ctrl-r`                                                                         | read receipts on / off (saved; read chats without others seeing it)                                                                                             |
 | chat list: `n`                                                                   | new group (name, then pick friends)                                                                                                                             |
 | chat list: `K` / `J`                                                             | move the selected pinned chat up / down                                                                                                                         |
-| `Tab`                                                                            | jump between the chat list and the open chat                                                                                                                    |
+| `Tab` / `Shift-Tab`                                                              | chat list → message line → messages and round again; `Shift-Tab` goes the other way                                                                             |
 | `Esc`                                                                            | back: viewer → messages → typing → chat list                                                                                                                    |
 | typing: `←` `→` `Home` `End` `Delete` `Backspace`                                | edit the message at the cursor (`Home` / `End`: start / end of the line)                                                                                        |
 | typing: `Ctrl-←` `Ctrl-→` `Ctrl-w` `Ctrl-u` `Ctrl-k`                             | previous / next word, delete the word before the cursor, delete to the start / end of the line (every text field)                                               |
@@ -475,6 +478,15 @@ cannot be changed, so a mistake can always be undone.
 | `/invite`, `/rename`, `/albums`, `/leave` (groups), `/mute`, `/unmute`           | the open chat's actions                                                                                                                                         |
 | `F1` while typing                                                                | the shortcuts, followed by every `/` command (plugins' included)                                                                                                |
 | `Ctrl-x` › *Plugins*, `Alt-<letter>`                                             | manage plugins in Settings › Plugins (install from Git, enable, configure, update, uninstall); plugin keys (rune itself never binds `Alt` letters)               |
+
+In the location dialog, `Ctrl-l` asks the Linux desktop location portal for a
+one-time device location (the operating system may ask you to grant access).
+The coordinates remain editable; if access is denied or no provider is
+available, enter them manually. Other platforms currently support manual
+coordinates only. With Settings › Chats › *Look up location addresses* turned
+on (it is off by default), the address field is filled from OpenStreetMap's
+Nominatim service, which means the coordinates are sent there; an address you
+type yourself is never replaced.
 
 **Plugins.** Plugins are WebAssembly modules in `~/.local/share/rune/plugins/<id>/`
 (`--plugins DIR` elsewhere, `--no-plugins` to start none). Installing one runs
@@ -586,7 +598,7 @@ terminal's own). The page background is always the terminal's.
 
 Opening a chat marks it as read (others see the read receipt) unless you
 pass `--no-read-receipts` or turn read receipts off (`Ctrl-r` anywhere, or in
-the settings or the main menu; a yellow *receipts off* badge sits on the chat list and the message line while they
+the settings or the main menu; a yellow *receipts off* badge sits at the right of the status line while they
 are). With them off a chat also stays unread here — its count, bold name and
 *Unread Messages* divider remain, as they do on your phone — until it is read
 with receipts on or on another device.

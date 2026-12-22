@@ -419,22 +419,40 @@ impl Drop for Worker {
 #[derive(Clone)]
 struct ReplySink {
     replies: mpsc::Sender<Reply>,
-    /// A wake-up was sent and [`Plugins::collect`] has not run since.
-    wake_pending: Arc<AtomicBool>,
-    wake: Arc<Mutex<Option<Waker>>>,
+    /// Held while a reply is posted and while [`Plugins::collect`] takes the
+    /// replies, so `wake_pending` is true exactly while replies wait.
+    wake: Arc<Mutex<WakeState>>,
+}
+
+struct WakeState {
+    /// A wake-up was sent (or is owed to the next waker) and
+    /// [`Plugins::collect`] has not run since.
+    wake_pending: bool,
+    waker: Option<Waker>,
+}
+
+impl WakeState {
+    fn lock(state: &Mutex<WakeState>) -> std::sync::MutexGuard<'_, WakeState> {
+        state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 }
 
 type Waker = Box<dyn Fn() + Send>;
 
 impl ReplySink {
     fn post(&self, reply: Reply) {
+        // Sending and marking the wake-up under one lock: marking after the
+        // send let `collect` take the reply in between, leaving the mark set
+        // with nothing waiting, and the next waker was woken for nothing.
+        let mut state = WakeState::lock(&self.wake);
         if self.replies.send(reply).is_err() {
             return; // the host is gone (quitting)
         }
-        if !self.wake_pending.swap(true, Ordering::AcqRel)
-            && let Some(wake) = self.wake.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
-        {
-            wake();
+        if !state.wake_pending {
+            state.wake_pending = true;
+            if let Some(wake) = &state.waker {
+                wake();
+            }
         }
     }
 }
@@ -708,28 +726,34 @@ impl Plugins {
             replies,
             sink: ReplySink {
                 replies: reply_sender,
-                wake_pending: Arc::new(AtomicBool::new(false)),
-                wake: Arc::new(Mutex::new(None)),
+                wake: Arc::new(Mutex::new(WakeState {
+                    wake_pending: false,
+                    waker: None,
+                })),
             },
         }
     }
 
     /// Called (from a worker thread) when replies are waiting for
-    /// [`collect`](Self::collect); once until `collect` runs.
+    /// [`collect`](Self::collect); once until `collect` runs. It is called
+    /// with a lock held, so it must only signal (never call into `Plugins`).
     pub fn on_reply(&self, wake: impl Fn() + Send + 'static) {
-        *self.sink.wake.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(wake));
-        if self.sink.wake_pending.load(Ordering::Acquire)
-            && let Some(wake) = self.sink.wake.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
-        {
+        let mut state = WakeState::lock(&self.sink.wake);
+        if state.wake_pending {
             wake();
         }
+        state.waker = Some(Box::new(wake));
     }
 
     /// Handle the replies that arrived: the effects of the plugins' actions.
     pub fn collect(&mut self) -> Vec<Effect> {
-        self.sink.wake_pending.store(false, Ordering::Release);
+        let waiting: Vec<Reply> = {
+            let mut state = WakeState::lock(&self.sink.wake);
+            state.wake_pending = false;
+            self.replies.try_iter().collect()
+        };
         let mut fx = Vec::new();
-        while let Ok(reply) = self.replies.try_recv() {
+        for reply in waiting {
             fx.extend(self.handle(reply));
         }
         fx

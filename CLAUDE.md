@@ -33,7 +33,11 @@ make check                                     # all of the above checks: fmt, c
 ```
 
 Workflow actions are pinned to full commit SHAs with the version in a comment (`@<sha> # v7.0.1`);
-update both together. Releases: a pushed tag `vX.Y.Z` (must equal `Cargo.toml`'s version; a `-suffix` makes it a pre-release) runs `.github/workflows/release.yml`:
+update both together (Dependabot does, `.github/dependabot.yml`, except `dtolnay/rust-toolchain`, which
+tracks its `stable` branch). Dependabot also proposes Cargo updates for the three lockfiles (rune,
+`plugin-sdk`, `plugins/snippets`; never crossterm, which is vendored). `.github/workflows/advisories.yml`
+checks those lockfiles against RustSec with cargo-deny (`deny.toml`) on every PR and push and daily;
+an advisory that does not apply goes in `deny.toml`'s `ignore` with its reason. Releases: a pushed tag `vX.Y.Z` (must equal `Cargo.toml`'s version; a `-suffix` makes it a pre-release) runs `.github/workflows/release.yml`:
 native builds for x86_64/aarch64 Linux (Ubuntu 22.04: glibc 2.35) and macOS (11.0+), each test-installed
 with `install.sh`, published with `SHA256SUMS` and `install.sh`. Archive names carry no version (so
 `releases/latest/download/` works); their folder is a prefix tree made by `make install PREFIX= DESTDIR=…`,
@@ -51,9 +55,14 @@ is needed for aws-lc-sys/SQLite, e.g. `zig cc`; set `AWS_LC_SYS_NO_JITTER_ENTROP
 
 `packaging/rune-tui.1` is the man page: a test (`cli::tests::man_page_lists_every_option`) fails when
 an option in `cli::USAGE` is missing from it. The default session is `cli::session_path`:
-`rune::dirs::data()/session.json` (`src/dirs.rs` is the one place that knows per-platform folders —
+`rune::dirs::data()/accounts/<serialized-display-name>/session.json`, paired with
+`session.db`; `cli::session_path` is only the legacy bootstrap path used when no
+account exists. `src/dirs.rs` is the one place that knows per-platform folders —
 XDG on Unix, `%LOCALAPPDATA%`/`%APPDATA%` on Windows, an absolute `XDG_*` wins everywhere; never read
-`HOME` elsewhere) (the dir is created 0700 at every start, before the `ltsm.wasm` check), falling back to `./session.json` while only that exists.
+`HOME` elsewhere). The data and `accounts` directories are created 0700 at every
+start, before the `ltsm.wasm` check. Existing `session.json` files are migrated
+into account directories on first use; the active account is remembered under
+`accounts/active-account`.
 
 Tests that run `ltsm.wasm` (`tests/ltsm.rs`, `e2ee::key_cache_tests`, QR login in `client_mock`) carry
 `#[cfg_attr(not(feature = "ltsm-tests"), ignore = "needs ltsm.wasm")]`: without the feature they are
@@ -186,7 +195,14 @@ else scans the chat newest first; matches are re-checked with `str::to_lowercase
 `cargo test --release --features tui --lib search_speed -- --ignored --nocapture`.
 `apply(op)` folds an operation in and advances
 the stream position (never backwards) in one transaction: internal `*_in(&Connection, …)` helpers
-let it combine the per-table writes. Writes are idempotent by message id. Store calls block (SQLite, one shared connection): code inside a tokio task goes through
+let it combine the per-table writes. The chat-list preview (`chats.preview`) is derived from the
+newest stored message (`newest_messages`) at start-up, after the server's chat list is merged and when
+a chat's history lands, unless the chat points at a newer message the store does not hold: previews
+describe history already here (decrypted, current wording) rather than whatever an earlier run left.
+Writes are idempotent by message id, and a
+sealed re-fetch never overwrites an already decrypted copy (`keep_decrypted`, which keeps
+the fresh copy's reactions); `undecrypted_messages`/`undecrypted_chats` find rows still
+sealed or carrying an `e2ee_error` for the TUI's decryption retries. Store calls block (SQLite, one shared connection): code inside a tokio task goes through
 `Store::run` (the blocking pool), as session file I/O there goes through `Session::{load,save}_async`. File-backed stores run
 with `secure_delete`; `clear` and an account switch checkpoint the WAL so deleted messages leave
 no copy.
@@ -236,15 +252,25 @@ overlay live in that overlay's module. A new method goes in the module of its ar
 `graphics/` holds picture code (`picture`, `piccache`, `cells`, `anim`, `avatar`, `fetchq`),
 `overlays/` the screens drawn over the chat (`modal`, `attach`, `stickers`,
 `settings`, `profile`, `albums`, `plugin_ui`); `input`, `keymap`, `links` sit
-beside `main.rs`, as do `cli`, `clipboard` (`c` copies a text message: `wl-copy`/`xclip`/`xsel`/`pbcopy`,
-else OSC 52; under `cfg(test)` into `clipboard::COPIED`), `notice`, `receipts`, `retry` and `theme` (every colour by role — `theme::t().accent`, `theme::muted()` — dark and light palettes, Auto from `COLORFGBG`, xterm-256 fallback without `COLORTERM=truecolor`; `ThemeMode::Custom` is the user's `theme.json` in the config dir, roles over a base palette, written once by `App::read_theme_file` and never over — a new role goes in `theme::ROLES` and the README; never hard-code a `Color` in drawing code; messages are `text::bubble`: a `STAVE` in the sender's colour, ours filled with `accent_soft`; `draw::shares_header` drops the header within a sender's minute, so header clicks (`hit.heads`) exist only where one is drawn). Child modules `use crate::*` and `main.rs` re-imports each by
+beside `main.rs`, as does `chrome` (the shared frame: main panes are unboxed — a `chrome::header`
+bar each, `chrome::divider` between them, `chrome::rule`/pills — and every overlay draws its box
+with `chrome::overlay`: breadcrumb title, keys on the bottom edge, one column of padding; messages
+are filled bubbles (`Look`: fill, selection bar, time/read meta beside the last row), grouped per
+sender within `GROUP_GAP_MS`, with day separators and short conversations anchored to the bottom), as do `cli`, `clipboard` (`c` copies a text message: `wl-copy`/`xclip`/`xsel`/`pbcopy`,
+else OSC 52; under `cfg(test)` into `clipboard::COPIED`), `notice`, `receipts`, `retry` and `theme` (every colour by role — `theme::t().accent`, `theme::muted()` — dark and light palettes, Auto from `COLORFGBG`, xterm-256 fallback without `COLORTERM=truecolor`; `ThemeMode::Custom` is the user's `theme.json` in the config dir, roles over a base palette, written once by `App::read_theme_file` and never over — a new role goes in `theme::ROLES` and the README; never hard-code a `Color` in drawing code). Child modules `use crate::*` and `main.rs` re-imports each by
 its short name, so `picture::…`, `modal::…` paths work everywhere. Single `App` state
 driven by a `tokio::select!` over crossterm events and an `mpsc` of `AppEvent`s;
 all network work runs in spawned tasks that post results back. A failed load posts
 `AppEvent::Failed(Job, …)` (or the view's own `Load::Failed` calls `retry_later`);
 `retry.rs` backs each `Job` off exponentially on its own schedule (capped at 5 min,
 10 min for per-item jobs, never given up) and `App::run_retries` restarts due ones; one
-job's success or failure never reschedules another. Writes of user data to the store go through `App::saved`, which
+job's success or failure never reschedules another. A sealed or failed message is temporary
+state: `Job::Decrypt(chat)` re-tries the chat's stored sealed/`e2ee_error` rows, and
+`AppEvent::Decrypted` writes the plain copies back and replaces their rows in place (never
+duplicating them or leaving a `🔒` error behind). Retries are queued on a failed live message,
+when history brings sealed rows, when a chat is opened, at start-up for every stored chat, and
+hurried when a live message opens there; permanent failures (tampered/unsupported)
+stop the pass. Writes of user data to the store go through `App::saved`, which
 puts a failure on the status line (cache writes stay best effort). A status message clears on
 the next key, click or paste once it has been drawn for 8 s (30 s if `status_is_error`):
 `App::expire_status`, never on a timer, so nothing goes while the user is away. `cli.rs` parses the
@@ -351,6 +377,11 @@ names `Ctrl-j` until Shift-Enter is known to work (`keymap::set_shift_enter`: ki
 Shift-Enter seen — remembered per `TERM_PROGRAM`/`TERM` as `cache.shift-enter.<term>`). Held-modifier
 hints need the kitty protocol too: without it (`keymap::lone_modifiers`) the help screen adds
 `plugin_ui::lone_modifiers_note`.
+
+**Panics (`guard.rs`).** Only a UI-thread panic restores the terminal; one on any other thread is caught
+(tokio, the plugin sandbox), so the hook logs it and posts `AppEvent::Panicked`. A spawned task whose result
+the app waits for goes through `guard::spawn` with the event to send instead (so nothing stays loading and the
+stream restarts). Library and store mutexes recover from poisoning (`PoisonError::into_inner`).
 
 **Plugins (`src/bin/rune-tui/plugins/`, `overlays/plugin_ui.rs`, `plugin-sdk/`;
 contract in `docs/PLUGINS.md`).** WebAssembly modules run by their own wasmtime

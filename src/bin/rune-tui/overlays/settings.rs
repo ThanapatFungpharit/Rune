@@ -64,6 +64,8 @@ pub struct Prefs {
     pub read_receipts: bool,
     /// Load pictures in chats automatically.
     pub auto_pictures: bool,
+    /// Fill a location's address from OpenStreetMap (sends the coordinates there).
+    pub lookup_addresses: bool,
     pub thumb_size: usize,
     pub theme: theme::ThemeMode,
 }
@@ -77,6 +79,7 @@ impl Default for Prefs {
             notify_focused: false,
             read_receipts: true,
             auto_pictures: true,
+            lookup_addresses: false,
             thumb_size: 2,
             theme: theme::ThemeMode::Auto,
         }
@@ -97,6 +100,7 @@ impl Prefs {
             notify_focused: flag("notify_focused", d.notify_focused),
             read_receipts: flag("read_receipts", d.read_receipts),
             auto_pictures: flag("auto_pictures", d.auto_pictures),
+            lookup_addresses: flag("lookup_addresses", d.lookup_addresses),
             thumb_size: get("thumb_size")
                 .and_then(|v| v.parse().ok())
                 .filter(|&n| n < THUMB_SIZES.len())
@@ -115,6 +119,7 @@ impl Prefs {
             ("notify_focused", self.notify_focused.to_string()),
             ("read_receipts", self.read_receipts.to_string()),
             ("auto_pictures", self.auto_pictures.to_string()),
+            ("lookup_addresses", self.lookup_addresses.to_string()),
             ("thumb_size", self.thumb_size.to_string()),
             ("theme", self.theme.as_str().to_owned()),
         ];
@@ -212,6 +217,7 @@ enum RowAct {
     ProfilePage,
     ReadReceipts,
     AutoPictures,
+    LookupAddresses,
     ThumbSize,
     Theme,
     /// Read `theme.json` again (after editing it by hand).
@@ -283,7 +289,8 @@ impl App {
             && !matches!(self.server_settings, Some(Load::Ready(_)) | Some(Load::Loading))
         {
             self.server_settings = Some(Load::Loading);
-            tokio::spawn(async move {
+            let (report, lost) = (tx.clone(), AppEvent::ServerSettings(Err(guard::LOST.into())));
+            guard::spawn(report, lost, async move {
                 let attrs: Vec<i64> = SERVER_TOGGLES.iter().map(|t| t.0).collect();
                 let res = client
                     .settings_attributes(&attrs)
@@ -293,7 +300,8 @@ impl App {
             });
         } else if tab == Tab::Account && self.my_profile.is_none() {
             self.my_profile = Some(Load::Loading);
-            tokio::spawn(async move {
+            let (report, lost) = (tx.clone(), AppEvent::MyProfile(Err(guard::LOST.into())));
+            guard::spawn(report, lost, async move {
                 let res = client.profile().await.map_err(|e| e.to_string());
                 let _ = tx.send(AppEvent::MyProfile(res));
             });
@@ -366,6 +374,11 @@ impl App {
                         "Load pictures automatically".into(),
                         on_off(p.auto_pictures),
                         RowAct::AutoPictures,
+                    ),
+                    (
+                        "Look up location addresses (OpenStreetMap)".into(),
+                        on_off(p.lookup_addresses),
+                        RowAct::LookupAddresses,
                     ),
                     (
                         "Picture size".into(),
@@ -664,6 +677,14 @@ impl App {
                 self.receipts_switched();
             }
             RowAct::AutoPictures => self.prefs.auto_pictures ^= true,
+            RowAct::LookupAddresses => {
+                self.prefs.lookup_addresses ^= true;
+                if self.prefs.lookup_addresses {
+                    self.status =
+                        "location coordinates you enter will be sent to OpenStreetMap to find the address"
+                            .into();
+                }
+            }
             RowAct::ThumbSize => {
                 self.thumb_size = (self.thumb_size + 1) % THUMB_SIZES.len();
                 self.prefs.thumb_size = self.thumb_size;
@@ -712,6 +733,9 @@ impl App {
                     }],
                     sel: 0,
                     error: None,
+                    location_request: None,
+                    coordinate_edit_revision: 0,
+                    geocode: modal::Geocode::default(),
                 };
                 return self.open_from_settings(|app| app.modal = Some(Modal::Form(form)));
             }
@@ -767,15 +791,8 @@ impl App {
 
     pub fn draw_settings(&mut self, f: &mut Frame, area: Rect, s: &mut SettingsPage, hint: String) {
         let r = modal::popup(area, 80, 18);
-        crate::picture::cover(f, r);
         self.hit.modal = Some(r);
-        let block = Block::bordered()
-            .border_type(BorderType::Rounded)
-            .border_style(Style::new().fg(theme::t().accent))
-            .title(Span::styled(" ⚙ Settings ", Style::new().bold()))
-            .title_bottom(frame_hint(&hint, r));
-        let inner = block.inner(r);
-        f.render_widget(block, r);
+        let inner = crate::chrome::overlay(f, r, "⚙ Settings", &hint);
         let [tabs, _, body] =
             Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Min(1)]).areas(inner);
         let mut spans = Vec::new();

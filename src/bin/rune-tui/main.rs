@@ -38,7 +38,8 @@
 //! viewer (from `~/.cache/rune/view`, so Downloads only holds what you
 //! saved), `p` the sender's profile, `x` unsend (yours, asks first). In the
 //! viewer: `←/→` previous/next media, `Space` play/pause, `s`, `o`, `u` (QR
-//! link), `Esc`. `Tab` jumps between the chat list and the open chat.
+//! link), `Esc`. `Tab` goes chat list → message line → messages and round again
+//! (`Shift-Tab` the other way).
 //!
 //! The chat list starts with the active chats; moving to the last one loads
 //! older and hidden chats, a page at a time. Group invitations are listed
@@ -46,7 +47,7 @@
 //! kept in order per pin list (`K`/`J` move the selected pin); unread pins
 //! sit at the top of the pinned section until read, and other unread chats
 //! (not muted ones) sit right under the pins until read. Unread chats out
-//! of view are counted on the list's border (`▲ n unread` / `▼ n unread`,
+//! of view are counted on the list's header and footer (`▲ n unread` / `▼ n unread`,
 //! click to go there); `u` selects the nearest unread chat. In the chat
 //! list `/` (or `Ctrl-f` anywhere) searches chats and friends, `m` opens the chat's menu (profile,
 //! albums, mute, pin, invite, rename, leave), `n` creates a group and `p`
@@ -100,7 +101,7 @@
 //! `names`, `media`, `files`, `messages`, `text` and `notice`.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{
@@ -120,6 +121,8 @@ use ratatui_image::FilterType;
 use ratatui_image::picker::Picker;
 use ratatui_image::picker::ProtocolType;
 
+mod chrome;
+
 mod chat_list;
 mod cli;
 mod clipboard;
@@ -128,11 +131,15 @@ mod draw;
 mod events;
 mod files;
 mod graphics;
+
+mod guard;
 mod input;
 mod keymap;
 mod keys;
 mod layout;
 mod links;
+
+mod location;
 mod login;
 mod media;
 mod messages;
@@ -154,7 +161,7 @@ use albums::media_type;
 use avatar::{Avatar, HEAD_AVATAR, LIST_AVATAR};
 use cells::CellMode;
 use chat_list::{Toward, fetch_invitations, find_word, name_rank, spawn_invite_check};
-use conversation::spawn_history;
+use conversation::{retryable_kind, spawn_decrypt, spawn_history};
 use draw::{CHAT_ROW_H, chat_time, frame_hint, hhmm, reaction_glyph, sender_color, status_is_error};
 use fetchq::{FetchQueue, MediaKey};
 use files::{
@@ -164,16 +171,17 @@ use files::{
 };
 use graphics::{anim, avatar, cells, fetchq, piccache, picture};
 use input::{Edit, TextInput};
-use keys::{plugin_keys_answer, typed_char};
+use keys::{COMPOSER_PROMPT_W, composer_text_w, plugin_keys_answer, typed_char};
 use login::{
-    Kept, LoginHome, find_login, login, make_secret_files_private, protection_notice, seal_plain_session,
+    Kept, LoginHome, RunExit, create_account, find_login, login, make_secret_files_private,
+    migrate_legacy_account, protection_notice, restart_for_add, restart_with_session, seal_plain_session,
     show_missing_wasm, sqlite_companion,
 };
 use media::{
     Downloaded, MAX_PICTURE, MediaStart, PREVIEW_CACHE_BYTES, STICKER_CACHE_BYTES, THUMB_CACHE_BYTES,
     THUMB_FILTER, THUMB_SIZES, VIEW_FILTER, decode_picture, rows_away,
 };
-use messages::{UNSENT_TEXT, preview_of, stored_to_ui, to_ui};
+use messages::{UNSENT_TEXT, preview_of, preview_of_stored, stored_to_ui, to_ui};
 use modal::{Action, Modal};
 use names::{
     IMAGE_CACHE_BYTES, cached_picture, cover_key, lookup_names, picture_key, resolvable, resolve_names,
@@ -188,7 +196,7 @@ use retry::{Job, RetryQueue};
 use rune::keychain::{Keychain as _, SystemKeychain};
 use rune::models::{Operation, content_type as ct, op_type};
 use rune::ops::message_id_cmp;
-use rune::store::{ChatRow, UserRow};
+use rune::store::{ChatRow, StoredMessage, UserRow};
 use rune::{
     Chat, Client, Config, Contact, MediaUpload, Message, MessageReaction, MidType, OpEvent, OutgoingMessage,
     PictureSize, Profile, Protection, QrLoginEvent, QrLoginOptions, ReactionKind, Session, StickerImage,
@@ -198,8 +206,8 @@ use settings::{NotifyMode, Prefs};
 use sync::{parse_boxes, spawn_chat_list, spawn_stream};
 use terminal::{STATUS_ERROR_KEEP, STATUS_KEEP, shift_enter_key, start};
 use text::{
-    LinkSpan, bubble, bubble_height, cell_safe, ellipsize, joins_previous, letter_start, split_spacing_marks,
-    wrap,
+    LinkSpan, Look, bubble, bubble_height, cell_safe, ellipsize, joins_previous, letter_start,
+    split_spacing_marks, wrap,
 };
 use tokio::sync::mpsc;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -264,7 +272,7 @@ impl ChatEntry {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 struct UiMsg {
     id: String,
     from: String,
@@ -426,6 +434,9 @@ enum AppEvent {
     History(String, Vec<Message>),
     /// Older history: chat, messages (oldest first), nothing older left?
     Older(String, Vec<Message>, bool),
+    /// Messages decrypted on a retry: chat, the ones that opened, and whether
+    /// any still wait for a key (or another batch remains).
+    Decrypted(String, Vec<Message>, bool),
     Incoming(Box<Operation>),
     /// A named stream event (`fullSync`, …).
     Control(String, serde_json::Value),
@@ -434,6 +445,10 @@ enum AppEvent {
     Status(String),
     /// A search in a chat finished (see `find`).
     Found(Box<find::Found>),
+    /// A one-shot device-location lookup, identified so stale results are ignored.
+    CurrentLocation(u64, Result<location::Coordinates, location::LocationError>),
+    /// Reverse-geocode result: request id and the address (if found).
+    Geocoded(u64, Option<String>),
     /// Group members and invitees, per chat.
     Members(HashMap<String, (Vec<String>, Vec<String>)>),
     /// LINE's per-chat notification setting, per mid.
@@ -487,6 +502,8 @@ enum AppEvent {
     PluginFiles(Vec<String>),
     /// A Git install or update made progress or ended.
     PluginInstall(plugin_ui::InstallEvent),
+    /// A thread other than this one panicked (see [`guard`]).
+    Panicked,
 }
 
 struct App {
@@ -585,6 +602,10 @@ struct App {
     media: FetchQueue<MediaKey, MediaStart>,
     messages: HashMap<String, Vec<UiMsg>>,
     loading: HashSet<String>,
+    /// Chats with a decryption retry running (see `Job::Decrypt`).
+    decrypting: HashSet<String>,
+    /// Chats whose messages needed a retry while that pass was running.
+    decrypt_again: HashSet<String>,
     open: Option<String>,
     focus: Focus,
     input: TextInput,
@@ -593,7 +614,14 @@ struct App {
     status: String,
     /// The status message as last drawn, and since when (see `expire_status`).
     status_since: Option<(String, Instant)>,
+    next_location_request: u64,
+    /// Monotonic counter for reverse-geocode requests.
+    next_geocode_request: u64,
     quit: bool,
+    accounts_dir: Option<PathBuf>,
+    session_path: Option<PathBuf>,
+    next_session: Option<PathBuf>,
+    add_account: bool,
     /// Selected message (index into the open chat's messages).
     sel: Option<usize>,
     /// Inline pictures, per message id (see `THUMB_CACHE_BYTES`).
@@ -816,13 +844,21 @@ impl App {
             media: FetchQueue::default(),
             messages: HashMap::new(),
             loading: HashSet::new(),
+            decrypting: HashSet::new(),
+            decrypt_again: HashSet::new(),
             open: None,
             focus: Focus::Chats,
             input: TextInput::default(),
             scroll: 0,
             status: String::new(),
             status_since: None,
+            next_location_request: 1,
+            next_geocode_request: 1,
             quit: false,
+            accounts_dir: None,
+            session_path: None,
+            next_session: None,
+            add_account: false,
             sel: None,
             thumbs: PicCache::new(THUMB_CACHE_BYTES),
             full: HashMap::new(),
@@ -896,6 +932,14 @@ impl App {
                 app.picture_paths.entry(u.mid).or_insert(p);
             }
         }
+        // Messages left sealed by an earlier run may open with the keys this
+        // session loaded: retry them without waiting for their chat to open.
+        for chat in app.store.undecrypted_chats().unwrap_or_default() {
+            app.retry_decryption(&chat);
+        }
+        // Previews from history already in the store, not from the last run's
+        // (possibly sealed, or differently worded) chat rows.
+        app.previews_from_store();
         app.sort_chats(None);
         if !app.list_rows().is_empty() {
             app.list.select(Some(0));

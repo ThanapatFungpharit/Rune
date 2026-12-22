@@ -108,7 +108,8 @@ pub fn rows_away(r: usize, start: usize, height: usize) -> fetchq::Distance {
 /// The picture is shrunk to `cap` pixels (what the largest thumbnail can
 /// show) once QR codes have been looked for at full size.
 fn spawn_thumb(client: Client, tx: mpsc::UnboundedSender<AppEvent>, m: Message, cap: (u32, u32)) {
-    tokio::spawn(async move {
+    let (report, lost) = (tx.clone(), AppEvent::Thumb(m.id.clone(), Err(guard::LOST.into())));
+    guard::spawn(report, lost, async move {
         let bytes = match media_type(&m) {
             ct::STICKER => {
                 let id = m.content_metadata.get("STKID").cloned().unwrap_or_default();
@@ -150,7 +151,8 @@ async fn decode(bytes: Vec<u8>) -> Option<image::DynamicImage> {
 /// Fetch the original (and a picture to show for it). If the original of an
 /// old picture/video is gone, fall back to its preview.
 fn spawn_full(client: Client, tx: mpsc::UnboundedSender<AppEvent>, m: Message) {
-    tokio::spawn(async move {
+    let (report, lost) = (tx.clone(), AppEvent::Full(m.id.clone(), Err(guard::LOST.into())));
+    guard::spawn(report, lost, async move {
         let res = async {
             let mut note = None;
             let data = if m.content_type == ct::STICKER {
@@ -508,7 +510,8 @@ mod tests {
             .collect();
         a.messages.insert("Ua".into(), msgs);
         a.open = Some("Ua".into());
-        let backend = ratatui::backend::TestBackend::new(100, 20);
+        // Room for about as many messages as there are slots.
+        let backend = ratatui::backend::TestBackend::new(100, 10);
         let mut term = ratatui::Terminal::new(backend).unwrap();
         term.draw(|f| a.draw(f)).unwrap();
         a.start_media();

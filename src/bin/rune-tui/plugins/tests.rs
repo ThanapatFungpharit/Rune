@@ -1751,3 +1751,40 @@ fn a_plugin_that_falls_behind_skips_background_events_and_stops_quickly() {
     );
     assert_eq!(state(&p, "laggy"), State::Disabled);
 }
+
+#[test]
+fn no_wake_up_is_left_over_once_the_replies_are_handled() {
+    // A worker posts a reply and then marks a wake-up as pending. If the host
+    // handled the reply in between, the mark outlived it, and the next waker
+    // was woken at once with nothing to collect (a flaky test on Windows).
+    let dir = TempDir::new("leftover-wake");
+    install(
+        &dir.0,
+        "calm",
+        r#","commands":[{"name":"calm","help":"x"}]"#,
+        &says("ok"),
+    );
+    let mut p = Plugins::new(
+        Store::open_in_memory().unwrap(),
+        Some(dir.0.clone()),
+        false,
+        RESERVED,
+    );
+    p.scan();
+    enable(&mut p, "calm");
+    let stale_wake_ups = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    for _ in 0..20000 {
+        let stale_wake_ups_seen = Arc::clone(&stale_wake_ups);
+        p.on_reply(move || {
+            stale_wake_ups_seen.fetch_add(1, Ordering::Relaxed);
+        });
+        assert_eq!(
+            stale_wake_ups.load(Ordering::Relaxed),
+            0,
+            "woken with nothing waiting"
+        );
+        p.on_reply(|| {});
+        assert!(p.command("calm", "", None).unwrap().is_empty());
+        assert_eq!(statuses(&p.settle()), ["calm: ok"]);
+    }
+}

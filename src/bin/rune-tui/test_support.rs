@@ -82,7 +82,11 @@ pub fn unread_app(last_seen: Option<&str>, unread: u32) -> App {
 }
 
 pub fn screen(a: &mut App) -> String {
-    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+    screen_at(a, 100, 30)
+}
+
+pub fn screen_at(a: &mut App, w: u16, h: u16) -> String {
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
     term.draw(|f| a.draw(f)).unwrap();
     term.backend()
         .buffer()

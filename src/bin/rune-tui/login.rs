@@ -297,6 +297,192 @@ pub fn make_secret_files_private(paths: &[PathBuf]) -> Vec<String> {
     notes
 }
 
+pub enum RunExit {
+    Quit,
+    Switch(PathBuf),
+    AddAccount,
+}
+
+pub fn move_account_data(
+    session_path: &Path,
+    account_session: &Path,
+    move_store: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let directory = account_session
+        .parent()
+        .ok_or("account session has no parent directory")?;
+    make_private_dir(directory)?;
+    let mut sources = vec![(session_path.to_owned(), account_session.to_owned())];
+    if move_store {
+        let old_db = session_path.with_extension("db");
+        let new_db = account_session.with_extension("db");
+        sources.push((old_db.clone(), new_db.clone()));
+        for suffix in ["-wal", "-shm"] {
+            sources.push((
+                PathBuf::from(format!("{}{suffix}", old_db.display())),
+                PathBuf::from(format!("{}{suffix}", new_db.display())),
+            ));
+        }
+    }
+
+    let mut moved = Vec::new();
+    for (from, to) in sources {
+        if from.exists() {
+            if let Err(e) = std::fs::rename(&from, &to) {
+                for (moved_from, moved_to) in moved.into_iter().rev() {
+                    let _ = std::fs::rename(moved_to, moved_from);
+                }
+                return Err(format!("cannot move account data {}: {e}", from.display()).into());
+            }
+            moved.push((from, to));
+        }
+    }
+    Ok(())
+}
+
+pub async fn create_account(accounts: &std::path::Path) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let session = login().await?;
+    let client = session.clone().into_client(Config::default())?;
+    let profile = client.profile().await?;
+    let directory = cli::account_directory(accounts, &profile.display_name, &profile.mid);
+    let target = directory.join("session.json");
+    let db = target.with_extension("db");
+    if target.exists() || db.exists() {
+        return Ok(target);
+    }
+    make_private_dir(&directory)?;
+    // The new account keeps its login in its own store, like any other.
+    let session = Session::from_client(&client);
+    tokio::task::spawn_blocking(move || -> rune::Result<()> {
+        let (store, _) = Store::open_protected(&db, &SystemKeychain)?;
+        store.save_session(&session)
+    })
+    .await
+    .map_err(std::io::Error::other)??;
+    cli::save_active_account(accounts, &target)?;
+    Ok(target)
+}
+
+/// Moves a login kept before accounts existed (`session_path` outside the
+/// accounts directory: its file and/or store) into the account directory
+/// named after LINE's display name and MID. Returns the new session path, or
+/// `None` when there is nothing to move.
+pub async fn migrate_legacy_account(
+    accounts: &Path,
+    session_path: &Path,
+    move_store: bool,
+) -> Result<Option<PathBuf>, Box<dyn std::error::Error>> {
+    if session_path.parent().and_then(Path::parent) == Some(accounts) {
+        return Ok(None);
+    }
+    let db = session_path.with_extension("db");
+    if !session_path.exists() && !db.exists() {
+        return Ok(None);
+    }
+    // Read the login with every handle closed again before any file moves.
+    let json = session_path.to_string_lossy().into_owned();
+    let found = tokio::task::spawn_blocking(move || -> Result<Option<Session>, String> {
+        let (store, sealed) = if db.exists() {
+            let (store, opened) = Store::open_protected(&db, &SystemKeychain).map_err(|e| e.to_string())?;
+            (store, Some(opened.protection.is_sealed()))
+        } else {
+            (Store::open_in_memory().map_err(|e| e.to_string())?, None)
+        };
+        let found = find_login(&store, sealed, &json, rune::SessionKeys::system())?;
+        Ok(found.map(|f| f.session))
+    })
+    .await
+    .map_err(std::io::Error::other)??;
+    let Some(session) = found else {
+        return Ok(None);
+    };
+    let client = session.into_client(Config::default())?;
+    let profile = client.profile().await?;
+    let directory = cli::account_directory(accounts, &profile.display_name, &profile.mid);
+    let account_session = directory.join("session.json");
+    if !account_session.exists() && !account_session.with_extension("db").exists() {
+        move_account_data(session_path, &account_session, move_store)?;
+    }
+    cli::save_active_account(accounts, &account_session)?;
+    Ok(Some(account_session))
+}
+
+pub fn restart_with_session(
+    opts: &cli::Options,
+    session: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    restart_process(opts, Some(session), false)
+}
+
+pub fn restart_for_add(opts: &cli::Options) -> Result<(), Box<dyn std::error::Error>> {
+    restart_process(opts, None, true)
+}
+
+fn restart_process(
+    opts: &cli::Options,
+    session: Option<&std::path::Path>,
+    add_account: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::ffi::OsString;
+
+    let mut args = Vec::<OsString>::new();
+    if !opts.read_receipts {
+        args.push("--no-read-receipts".into());
+    }
+    if !opts.graphics {
+        args.push("--no-graphics".into());
+    }
+    if !opts.mouse {
+        args.push("--no-mouse".into());
+    }
+    let mode = match opts.cells {
+        CellMode::Half => "half",
+        CellMode::Quadrant => "quadrant",
+        CellMode::Sextant => "sextant",
+    };
+    args.extend(["--cells".into(), mode.into()]);
+    if let Some(db) = &opts.db {
+        args.extend(["--db".into(), db.as_os_str().to_owned()]);
+    }
+    if opts.no_store {
+        args.push("--no-store".into());
+    }
+    if let Some(log) = &opts.log {
+        args.extend(["--log".into(), log.as_os_str().to_owned()]);
+    }
+    if let Some(plugins) = &opts.plugins {
+        args.extend(["--plugins".into(), plugins.as_os_str().to_owned()]);
+    }
+    if opts.no_plugins {
+        args.push("--no-plugins".into());
+    }
+    if opts.default_keys {
+        args.push("--default-keys".into());
+    }
+    if add_account {
+        args.push("--internal-add-account".into());
+    }
+    if let Some(session) = session {
+        args.push(session.as_os_str().to_owned());
+    }
+    let mut command = std::process::Command::new(std::env::current_exe()?);
+    command.args(args);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        Err(command.exec().into())
+    }
+    #[cfg(not(unix))]
+    {
+        let status = command.status()?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("rune-tui replacement exited with {status}").into())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -356,6 +542,48 @@ mod tests {
         );
         assert!(make_secret_files_private(&[db]).is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn migrating_legacy_account_data_preserves_session_and_store_files() {
+        let root = std::env::temp_dir().join(format!("rune-account-migration-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let legacy = root.join("session.json");
+        let legacy_db = root.join("session.db");
+        let account_session = root.join("accounts/Alice~U1/session.json");
+        let account_db = account_session.with_extension("db");
+        let session = Session::default();
+        session.save(&legacy).unwrap();
+        for (path, value) in [
+            (legacy_db.clone(), b"database".as_slice()),
+            (
+                PathBuf::from(format!("{}-wal", legacy_db.display())),
+                b"wal".as_slice(),
+            ),
+            (
+                PathBuf::from(format!("{}-shm", legacy_db.display())),
+                b"shm".as_slice(),
+            ),
+        ] {
+            std::fs::write(path, value).unwrap();
+        }
+
+        move_account_data(&legacy, &account_session, true).unwrap();
+
+        assert!(!legacy.exists());
+        assert!(!legacy_db.exists());
+        assert_eq!(Session::load(&account_session).unwrap(), session);
+        assert_eq!(std::fs::read(&account_db).unwrap(), b"database");
+        assert_eq!(
+            std::fs::read(PathBuf::from(format!("{}-wal", account_db.display()))).unwrap(),
+            b"wal"
+        );
+        assert_eq!(
+            std::fs::read(PathBuf::from(format!("{}-shm", account_db.display()))).unwrap(),
+            b"shm"
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// A directory for one test, removed when dropped.

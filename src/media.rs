@@ -29,6 +29,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::PoisonError;
 use std::time::{Duration, Instant};
 
 use aes::Aes256;
@@ -374,6 +375,12 @@ pub fn sticker_url(sticker_id: &str, variant: StickerImage) -> String {
     format!("{STICKER_CDN}/stickershop/v1/sticker/{sticker_id}/{file}")
 }
 
+/// An Apple "iPhone-optimised" PNG: a `CgBI` chunk before `IHDR`
+/// (byte-swapped, premultiplied pixels in a raw deflate stream).
+fn is_cgbi_png(data: &[u8]) -> bool {
+    data.starts_with(b"\x89PNG\r\n\x1a\n") && data.get(12..16) == Some(&b"CgBI"[..])
+}
+
 /// Public URL of a sticker package's icon (`STKPKGID`).
 pub fn sticker_package_icon_url(package_id: &str) -> String {
     format!("{STICKER_CDN}/stickershop/v1/product/{package_id}/LINEStorePC/main.png")
@@ -526,7 +533,7 @@ fn parse_encrypted_token(raw: &str) -> Option<String> {
 
 impl Client {
     fn media(&self) -> std::sync::MutexGuard<'_, MediaState> {
-        self.media.lock().unwrap()
+        self.media.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The cached OBS token, fetched if there is none or if the cached one is
@@ -811,10 +818,22 @@ impl Client {
         self.public_get(&url, MAX_PICTURE_DOWNLOAD).await
     }
 
-    /// Download a sticker image (public CDN).
+    /// Download a sticker image (public CDN). The built-in packs serve their
+    /// `iPhone/` pictures as Apple's CgBI PNGs, which no PNG decoder reads:
+    /// those fall back to the plain `android/sticker.png`.
     pub async fn download_sticker(&self, sticker_id: &str, variant: StickerImage) -> Result<Vec<u8>> {
-        self.public_get(&sticker_url(sticker_id, variant), MAX_PICTURE_DOWNLOAD)
-            .await
+        let data = self
+            .public_get(&sticker_url(sticker_id, variant), MAX_PICTURE_DOWNLOAD)
+            .await?;
+        if variant == StickerImage::Static2x && is_cgbi_png(&data) {
+            return self
+                .public_get(
+                    &sticker_url(sticker_id, StickerImage::Static),
+                    MAX_PICTURE_DOWNLOAD,
+                )
+                .await;
+        }
+        Ok(data)
     }
 
     /// Download a LINE emoji picture (public CDN), e.g. a paid reaction's.
@@ -1050,6 +1069,16 @@ mod tests {
             assert_eq!(emoji_url(p, e), None, "{p} {e}");
         }
         assert!(emoji_meta_url("670e/../..").is_none());
+    }
+
+    #[test]
+    fn cgbi_pngs_are_recognised() {
+        let mut cgbi = b"\x89PNG\r\n\x1a\n\0\0\0\x04CgBI".to_vec();
+        assert!(is_cgbi_png(&cgbi));
+        cgbi[12..16].copy_from_slice(b"IHDR");
+        assert!(!is_cgbi_png(&cgbi));
+        assert!(!is_cgbi_png(b"\x89PNG\r\n\x1a\n"));
+        assert!(!is_cgbi_png(b"GIF89a\0\0\0\0\0\0CgBI"));
     }
 
     #[test]

@@ -25,6 +25,15 @@ pub fn plugin_keys_answer(ctx: keymap::Ctx) -> bool {
     )
 }
 
+/// Text columns of a message line `width` columns wide: the prompt before
+/// the text and a column after it.
+pub fn composer_text_w(width: u16) -> usize {
+    width.saturating_sub(COMPOSER_PROMPT_W + 1) as usize
+}
+
+/// The message line's prompt (`› `, with the margin before it).
+pub const COMPOSER_PROMPT_W: u16 = 3;
+
 pub fn typed_char(k: &KeyEvent) -> Option<char> {
     match k.code {
         KeyCode::Char(c)
@@ -255,6 +264,7 @@ impl App {
             Some(Cmd::PageDown) => self.move_chat_sel(self.chat_page()),
             // The query stays for coming back (see `App::left_search`).
             Some(Cmd::SwitchFocus) if self.open.is_some() => self.focus = Focus::Input,
+            Some(Cmd::SwitchFocusBack) if self.open.is_some() => self.focus_messages(Focus::Input),
             cmd => {
                 let selected = self.selected_mid();
                 match self.chat_query.edit(cmd, k) {
@@ -291,6 +301,7 @@ impl App {
                 }
             }
             Some(Cmd::SwitchFocus) if self.open.is_some() => self.focus = Focus::Input,
+            Some(Cmd::SwitchFocusBack) if self.open.is_some() => self.focus_messages(Focus::Input),
             Some(Cmd::Menu) => {
                 if let Some(mid) = selected {
                     self.chat_menu(&mid);
@@ -329,7 +340,8 @@ impl App {
             Some(Cmd::Back) if self.replying.take().is_some() => {
                 self.status = "reply cancelled".into();
             }
-            Some(Cmd::Back | Cmd::SwitchFocus) => self.focus = Focus::Chats,
+            Some(Cmd::Back | Cmd::SwitchFocusBack) => self.focus = Focus::Chats,
+            Some(Cmd::SwitchFocus) => self.focus_messages(Focus::Chats),
             Some(Cmd::Up) if self.input.move_row(-1, width) => {}
             Some(Cmd::Down) => {
                 self.input.move_row(1, width);
@@ -346,9 +358,21 @@ impl App {
         }
     }
 
+    /// Tab's stop between the message line and the chat list: the newest
+    /// message selected, or the next stop (`otherwise`) when there is none.
+    fn focus_messages(&mut self, otherwise: Focus) {
+        match self.open_messages().len().checked_sub(1) {
+            Some(newest) => self.select_msg(Some(newest)),
+            None => self.focus = otherwise,
+        }
+    }
+
     /// Text columns of the composer as last drawn (0 before the first frame: no wrapping).
     fn input_width(&self) -> usize {
-        self.hit.input.width.saturating_sub(2) as usize
+        if self.hit.input.width == 0 {
+            return 0;
+        }
+        composer_text_w(self.hit.input.width)
     }
 
     fn messages_key(&mut self, cmd: Option<keymap::Cmd>, k: &KeyEvent) {
@@ -368,7 +392,7 @@ impl App {
                 }
             }
             Some(Cmd::Left | Cmd::SwitchFocus) => self.focus = Focus::Chats,
-            Some(Cmd::Right | Cmd::Back) => self.focus = Focus::Input,
+            Some(Cmd::Right | Cmd::Back | Cmd::SwitchFocusBack) => self.focus = Focus::Input,
             Some(Cmd::PageUp) => self.scroll_by(10),
             Some(Cmd::PageDown) => self.scroll_by(-10),
             Some(Cmd::Home) => self.select_msg((!self.open_messages().is_empty()).then_some(0)),
@@ -645,6 +669,9 @@ impl App {
             Cmd::FindInChat => self.open.is_some(),
             Cmd::OpenLink => msg.is_some_and(|m| !self.links_of(m).is_empty()),
             Cmd::PlayPause => self.viewer_plays() || self.viewer_animates(),
+            Cmd::CurrentLocation => {
+                matches!(&self.modal, Some(Modal::Form(form)) if form.kind == modal::FormKind::Location)
+            }
             Cmd::ResetKey => matches!(
                 &self.modal,
                 Some(Modal::Shortcuts(p)) if p.selected().is_some_and(|(t, c)| self.keys.is_custom(t, c))
@@ -743,6 +770,232 @@ mod tests {
         assert_eq!(a.input, "?mjkq");
     }
 
+    fn pending_location_form(request: u64) -> modal::Form {
+        modal::Form {
+            title: " Send a location ".into(),
+            kind: modal::FormKind::Location,
+            fields: [
+                ("Title", ""),
+                ("Address", ""),
+                ("Latitude", "1"),
+                ("Longitude", "2"),
+            ]
+            .into_iter()
+            .map(|(label, value)| modal::Field {
+                label: label.into(),
+                value: value.into(),
+                hint: "".into(),
+            })
+            .collect(),
+            sel: 2,
+            error: None,
+            location_request: Some(modal::LocationRequest {
+                id: request,
+                coordinate_edit_revision: 0,
+            }),
+            coordinate_edit_revision: 0,
+            geocode: modal::Geocode::default(),
+        }
+    }
+
+    #[test]
+    fn current_location_fills_editable_coordinates_in_the_open_form() {
+        let mut a = app();
+        a.modal = Some(Modal::Form(pending_location_form(4)));
+
+        a.handle_event(AppEvent::CurrentLocation(
+            4,
+            Ok(location::Coordinates {
+                latitude: 13.7466,
+                longitude: 100.5347,
+            }),
+        ));
+
+        let Some(Modal::Form(form)) = &a.modal else {
+            panic!("location form stays open")
+        };
+        assert_eq!(form.fields[2].value.as_str(), "13.7466");
+        assert_eq!(form.fields[3].value.as_str(), "100.5347");
+        assert!(form.location_request.is_none());
+        assert!(form.error.is_none());
+        a.modal_key(KeyEvent::new(KeyCode::Char('5'), KeyModifiers::NONE));
+        let Some(Modal::Form(form)) = &a.modal else {
+            panic!("location form stays open")
+        };
+        assert_eq!(form.fields[2].value.as_str(), "13.74665");
+    }
+
+    fn location_form(a: &App) -> &modal::Form {
+        match &a.modal {
+            Some(Modal::Form(form)) => form,
+            _ => panic!("location form stays open"),
+        }
+    }
+
+    #[test]
+    fn address_lookup_is_off_until_turned_on() {
+        let mut a = app();
+        assert!(!a.prefs.lookup_addresses);
+        a.modal = Some(Modal::Form(pending_location_form(1)));
+        a.modal_key(KeyEvent::new(KeyCode::Char('5'), KeyModifiers::NONE));
+        assert_eq!(
+            location_form(&a).geocode.pending,
+            None,
+            "no coordinates leave unasked"
+        );
+    }
+
+    #[test]
+    fn address_lookup_never_replaces_a_typed_address() {
+        let mut a = app();
+        a.prefs.lookup_addresses = true;
+        a.modal = Some(Modal::Form(pending_location_form(1)));
+        a.modal_key(KeyEvent::new(KeyCode::Char('5'), KeyModifiers::NONE));
+        let first = location_form(&a).geocode.pending.expect("lookup started");
+        assert_eq!((first.lat, first.lon), (15.0, 2.0));
+        // A result fills an empty address field.
+        a.handle_event(AppEvent::Geocoded(first.id, Some("Old Town".into())));
+        assert_eq!(location_form(&a).fields[1].value.as_str(), "Old Town");
+
+        // New coordinates: their lookup replaces the address it filled …
+        a.modal_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        let second = location_form(&a).geocode.pending.unwrap();
+        assert_eq!((second.lat, second.lon), (1.0, 2.0));
+        a.handle_event(AppEvent::Geocoded(second.id, Some("New Town".into())));
+        assert_eq!(location_form(&a).fields[1].value.as_str(), "New Town");
+
+        // … but never one the user typed while it ran.
+        a.modal_key(KeyEvent::new(KeyCode::Char('7'), KeyModifiers::NONE));
+        let third = location_form(&a).geocode.pending.unwrap();
+        a.modal_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        a.modal_key(KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE));
+        a.handle_event(AppEvent::Geocoded(third.id, Some("Elsewhere".into())));
+        assert_eq!(location_form(&a).fields[1].value.as_str(), "New Town!");
+    }
+
+    #[test]
+    fn coordinates_changed_during_a_lookup_get_their_own() {
+        let mut a = app();
+        a.prefs.lookup_addresses = true;
+        a.modal = Some(Modal::Form(pending_location_form(1)));
+        a.modal_key(KeyEvent::new(KeyCode::Char('5'), KeyModifiers::NONE));
+        let first = location_form(&a).geocode.pending.unwrap();
+        // Typed while the first one runs: no second request yet.
+        a.modal_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        assert_eq!(location_form(&a).geocode.pending, Some(first));
+        // The first one's end starts the lookup of what the fields hold now;
+        // a failed lookup leaves the address alone.
+        a.handle_event(AppEvent::Geocoded(first.id, None));
+        let next = location_form(&a).geocode.pending.expect("follow-up lookup");
+        assert_ne!(next.id, first.id);
+        assert_eq!((next.lat, next.lon), (1.0, 2.0));
+        assert_eq!(location_form(&a).fields[1].value.as_str(), "");
+        // A stale answer is ignored.
+        a.handle_event(AppEvent::Geocoded(first.id, Some("stale".into())));
+        assert_eq!(location_form(&a).fields[1].value.as_str(), "");
+    }
+
+    #[test]
+    fn current_location_does_not_replace_coordinates_edited_while_pending() {
+        let mut a = app();
+        a.modal = Some(Modal::Form(pending_location_form(5)));
+        a.modal_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
+        a.modal_paste("4");
+        assert!(matches!(
+            &a.modal,
+            Some(Modal::Form(form)) if form.coordinate_edit_revision == 2
+        ));
+
+        a.handle_event(AppEvent::CurrentLocation(
+            5,
+            Ok(location::Coordinates {
+                latitude: 13.7466,
+                longitude: 100.5347,
+            }),
+        ));
+
+        let Some(Modal::Form(form)) = &a.modal else {
+            panic!("location form stays open")
+        };
+        assert_eq!(form.fields[2].value.as_str(), "134");
+        assert_eq!(form.fields[3].value.as_str(), "2");
+        assert!(form.location_request.is_none());
+        assert!(a.status.contains("kept your coordinate edits"));
+    }
+
+    #[test]
+    fn denied_and_stale_location_results_leave_the_form_usable() {
+        let mut a = app();
+        a.modal = Some(Modal::Form(pending_location_form(6)));
+
+        a.handle_event(AppEvent::CurrentLocation(
+            7,
+            Err(location::LocationError::PermissionDenied),
+        ));
+        assert!(matches!(
+            &a.modal,
+            Some(Modal::Form(form)) if form.location_request.is_some() && form.error.is_none()
+        ));
+
+        a.handle_event(AppEvent::CurrentLocation(
+            6,
+            Err(location::LocationError::PermissionDenied),
+        ));
+        let Some(Modal::Form(form)) = &a.modal else {
+            panic!("location form stays open")
+        };
+        assert_eq!(form.fields[2].value.as_str(), "1");
+        assert_eq!(form.fields[3].value.as_str(), "2");
+        assert!(form.location_request.is_none());
+        assert!(form.error.as_deref().unwrap().contains("denied"));
+
+        a.modal = None;
+        a.handle_event(AppEvent::CurrentLocation(
+            6,
+            Ok(location::Coordinates {
+                latitude: 13.0,
+                longitude: 100.0,
+            }),
+        ));
+        assert!(a.modal.is_none());
+    }
+
+    #[test]
+    fn invalid_current_location_result_does_not_replace_manual_values() {
+        let mut a = app();
+        a.modal = Some(Modal::Form(pending_location_form(9)));
+
+        a.handle_event(AppEvent::CurrentLocation(
+            9,
+            Ok(location::Coordinates {
+                latitude: f64::NAN,
+                longitude: 100.0,
+            }),
+        ));
+
+        let Some(Modal::Form(form)) = &a.modal else {
+            panic!("location form stays open")
+        };
+        assert_eq!(form.fields[2].value.as_str(), "1");
+        assert_eq!(form.fields[3].value.as_str(), "2");
+        assert!(form.error.as_deref().unwrap().contains("invalid coordinates"));
+    }
+
+    #[test]
+    fn current_location_shortcut_is_available_only_in_location_form() {
+        let mut a = app();
+        assert!(!a.available(keymap::Cmd::CurrentLocation));
+        a.modal = Some(Modal::Form(pending_location_form(8)));
+        assert!(a.available(keymap::Cmd::CurrentLocation));
+        assert_eq!(
+            keymap::resolve(
+                keymap::Ctx::Form,
+                &KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL)
+            ),
+            Some(keymap::Cmd::CurrentLocation)
+        );
+    }
+
     #[test]
     fn help_opens_from_chat_list_and_f1_works_while_typing() {
         let mut a = app();
@@ -839,6 +1092,9 @@ mod tests {
             }],
             sel: 0,
             error: None,
+            location_request: None,
+            coordinate_edit_revision: 0,
+            geocode: modal::Geocode::default(),
         }));
         key_with_modifiers(&mut a, KeyCode::Char('c'), KeyModifiers::CONTROL);
         assert!(a.quit);
@@ -862,6 +1118,41 @@ mod tests {
         a.viewer = Some("00".into());
         key(&mut a, KeyCode::Char('m'));
         assert!(matches!(a.modal, Some(Modal::Menu(_))));
+    }
+
+    #[test]
+    fn account_manager_switches_adds_and_removes_inactive_accounts() {
+        let root = std::env::temp_dir().join(format!("rune-account-menu-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let active = root.join("Alice~U1");
+        let other = root.join("Bob~U2");
+        std::fs::create_dir_all(&active).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(active.join("session.json"), "{}").unwrap();
+        std::fs::write(other.join("session.json"), "{}").unwrap();
+
+        let mut a = app();
+        a.accounts_dir = Some(root.clone());
+        a.session_path = Some(active.join("session.json"));
+        a.run_action(Action::Accounts);
+        let Some(Modal::Menu(menu)) = &a.modal else {
+            panic!("account manager menu")
+        };
+        assert!(menu.items.iter().any(|(label, _)| label.contains("Alice")));
+        assert!(menu.items.iter().any(|(label, _)| label.contains("Bob")));
+        a.run_action(Action::SwitchAccount(other.join("session.json")));
+        assert!(a.quit);
+        assert_eq!(a.next_session, Some(other.join("session.json")));
+
+        let mut a = app();
+        a.accounts_dir = Some(root.clone());
+        a.session_path = Some(active.join("session.json"));
+        a.run_action(Action::ConfirmDeleteAccount(other.join("session.json")));
+        assert!(matches!(a.modal, Some(Modal::Confirm(_))));
+        a.run_action(Action::DeleteAccount(other.join("session.json")));
+        assert!(!other.exists());
+        assert!(active.join("session.json").exists());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -918,8 +1209,8 @@ mod tests {
         term.draw(|f| a.draw(f)).unwrap();
         let (y0, _, i) = a.hit.msgs[0];
         let r = a.hit.conv;
-        // Row 0 is the sender's name (opens their profile), row 1 the text.
-        click(&mut a, r.x + 3, y0 + 1);
+        // Our own messages have no name row: the first row is the text.
+        click(&mut a, r.x + 3, y0);
         assert_eq!((a.focus, a.sel), (Focus::Messages, Some(i)));
         let r = a.hit.input;
         click(&mut a, r.x + 3, r.y + 1);
@@ -1146,8 +1437,11 @@ mod tests {
         a.on_paste("a\nb ");
         assert_eq!(a.input, "a\nb > ell");
         let screen = screen(&mut a);
-        assert!(screen.contains("Message · 2 lines"), "{screen}");
-        assert!(screen.contains("│a ") && screen.contains("│b > ell"), "{screen}");
+        assert!(screen.contains("2 lines ─"), "{screen}");
+        assert!(
+            screen.contains(" › a ") && screen.contains("   b > ell"),
+            "{screen}"
+        );
         // Home goes to the start of the cursor's line; Backspace there joins lines.
         key(&mut a, KeyCode::Home);
         key(&mut a, KeyCode::Backspace);
@@ -1225,10 +1519,33 @@ mod tests {
         let mut a = app();
         a.open_chat("Ua".into());
         a.focus = Focus::Chats;
-        key_with_modifiers(&mut a, KeyCode::BackTab, KeyModifiers::SHIFT);
-        assert_eq!(a.focus, Focus::Input);
-        key_with_modifiers(&mut a, KeyCode::BackTab, KeyModifiers::SHIFT);
+        // Shift-Tab goes the other way round: list, messages, message line.
+        for (mods, want) in [
+            (KeyModifiers::SHIFT, Focus::Messages),
+            (KeyModifiers::NONE, Focus::Input),
+            (KeyModifiers::SHIFT, Focus::Chats),
+        ] {
+            key_with_modifiers(&mut a, KeyCode::BackTab, mods);
+            assert_eq!(a.focus, want);
+        }
+        assert_eq!(a.sel, Some(2), "the newest message is selected");
+    }
+
+    #[test]
+    fn tab_visits_the_list_the_message_line_and_the_messages() {
+        let mut a = app();
+        a.open_chat("Ua".into());
+        a.focus = Focus::Chats;
+        for want in [Focus::Input, Focus::Messages, Focus::Chats, Focus::Input] {
+            key(&mut a, KeyCode::Tab);
+            assert_eq!(a.focus, want);
+        }
+        // A chat with no messages has no stop between the message line and the list.
+        a.messages.insert("Ua".into(), Vec::new());
+        key(&mut a, KeyCode::Tab);
         assert_eq!(a.focus, Focus::Chats);
+        key(&mut a, KeyCode::BackTab);
+        assert_eq!(a.focus, Focus::Input);
     }
 
     #[test]

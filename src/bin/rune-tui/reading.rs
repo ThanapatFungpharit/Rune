@@ -188,7 +188,9 @@ impl App {
     #[cfg(not(test))]
     fn start_receipt(&mut self, s: receipts::Send) {
         let (client, tx, ticket) = (self.client.clone(), self.tx.clone(), s.ticket);
-        let task = tokio::spawn(async move {
+        let lost = AppEvent::Receipt(s.clone(), receipts::Outcome::Retry);
+        let report = tx.clone();
+        let task = guard::spawn(report, lost, async move {
             let outcome = match client.mark_read(&s.chat, &s.id).await {
                 Ok(()) => receipts::Outcome::Acked,
                 Err(e) => {
@@ -377,8 +379,8 @@ mod tests {
         let shown = screen(&mut a);
         assert_eq!(
             shown.matches("◌ receipts off").count(),
-            2,
-            "chat list and message line: {shown}"
+            1,
+            "the status line: {shown}"
         );
         a.focus = Focus::Input;
         key_with_modifiers(&mut a, KeyCode::Char('r'), KeyModifiers::CONTROL);

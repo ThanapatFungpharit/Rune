@@ -239,6 +239,9 @@ impl App {
             ],
             sel: 0,
             error: None,
+            location_request: None,
+            coordinate_edit_revision: 0,
+            geocode: modal::Geocode::default(),
         }));
     }
 
@@ -829,6 +832,9 @@ impl App {
                             .collect(),
                         sel: 0,
                         error: None,
+                        location_request: None,
+                        coordinate_edit_revision: 0,
+                        geocode: modal::Geocode::default(),
                     }));
                 }
                 Effect::InsertText(text) => {
@@ -1272,21 +1278,17 @@ impl App {
             }],
             sel: 0,
             error: None,
+            location_request: None,
+            coordinate_edit_revision: 0,
+            geocode: modal::Geocode::default(),
         }));
     }
 
     pub fn draw_plugins(&mut self, f: &mut Frame, area: Rect, m: &mut Manager, hint: String) {
         let r = modal::popup(area, 84, 24);
-        crate::picture::cover(f, r);
         self.hit.modal = Some(r);
         let title = format!(" ⚙ Settings › Plugins › {} ", self.plugin_name(&m.plugin));
-        let block = Block::bordered()
-            .border_type(BorderType::Rounded)
-            .border_style(Style::new().fg(theme::t().accent))
-            .title(Span::styled(title, Style::new().bold()))
-            .title_bottom(frame_hint(&hint, r));
-        let body = block.inner(r);
-        f.render_widget(block, r);
+        let body = crate::chrome::overlay(f, r, &title, &hint);
         let rows = self.plugin_rows(&m.plugin);
         if rows.get(m.sel()).is_none_or(|r| r.act == RowAct::None)
             && let Some(i) = rows.iter().position(|r| r.act != RowAct::None)
@@ -1391,18 +1393,11 @@ impl App {
             .max()
             .unwrap_or(30)
             .clamp(30, 100)
-            + 4;
+            + 6;
         let want_h = (view.lines.len() as u16 + 2).max(5);
         let r = modal::popup(area, want_w as u16, want_h.min(area.height * 4 / 5));
-        crate::picture::cover(f, r);
         self.hit.modal = Some(r);
-        let block = Block::bordered()
-            .border_type(BorderType::Rounded)
-            .border_style(Style::new().fg(theme::t().accent))
-            .title(Span::styled(format!(" {} ", view.title), Style::new().bold()))
-            .title_bottom(frame_hint(&hint, r));
-        let body = block.inner(r);
-        f.render_widget(block, r);
+        let body = crate::chrome::overlay(f, r, &view.title, &hint);
         let h = body.height as usize;
         let max_scroll = view.lines.len().saturating_sub(h);
         v.scroll = match view.selected {

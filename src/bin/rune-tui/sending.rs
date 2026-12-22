@@ -319,8 +319,8 @@ mod tests {
         type_text(&mut a, "/mute");
         assert_eq!(a.input, "hi\nthere\n\n/mute");
         let shown = screen(&mut a);
-        assert!(shown.contains("Message · 4 lines"), "{shown}");
-        assert!(shown.contains("│there "), "the composer grew: {shown}");
+        assert!(shown.contains("4 lines ─"), "{shown}");
+        assert!(shown.contains("   there "), "the composer grew: {shown}");
         // ↑ walks up the lines, and only above the first selects messages.
         for _ in 0..3 {
             key(&mut a, KeyCode::Up);

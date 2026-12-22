@@ -19,6 +19,11 @@ logs in by QR code (scan it with the LINE app).
 .PP
 Inside the app, \fBCtrl\-x\fR opens the main menu and \fB?\fR lists the keys
 of the screen you are on.
+.PP
+Choose \fBAccounts\fR from the main menu to switch accounts, add an account
+by QR login, or remove an inactive account and its local store. Accounts are
+stored separately under \fI$XDG_DATA_HOME/rune/accounts/\fR; each account
+directory contains its \fIsession.json\fR and \fIsession.db\fR.
 .SH OPTIONS
 .TP
 .B \-\-no\-read\-receipts
@@ -63,19 +68,19 @@ Show the options.
 Show the version.
 .SH FILES
 .TP
-.I $XDG_DATA_HOME/rune/session.db
-The local store: your login (tokens and Letter Sealing keys), chats,
+.I $XDG_DATA_HOME/rune/accounts/<account>/session.db
+That account's local store: your login (tokens and Letter Sealing keys), chats,
 decrypted messages, contacts, settings. The whole file is encrypted
 (SQLCipher) with a key kept in the system keychain (the macOS Keychain,
 Windows Credential Manager, or the Secret Service on Linux, service
 \fBrune\fR, entry \fBstore-key\fR); where there is none it is
 unencrypted and readable only by you. An unencrypted store is encrypted at
-the next start that gets a key.
+the next start that gets a key. Accounts are chosen in the main menu;
+legacy sessions are migrated into an account directory on first use.
 .TP
-.I $XDG_DATA_HOME/rune/session.json
-The default \fISESSION\fR (\fI~/.local/share/rune/\fR when
-\fBXDG_DATA_HOME\fR is unset; when it does not exist but
-\fI./session.json\fR does, that one is used); the store is \fISESSION\fR
+.I $XDG_DATA_HOME/rune/accounts/<account>/session.json
+The account's \fISESSION\fR path (\fI~/.local/share/rune/accounts/\fR when
+\fBXDG_DATA_HOME\fR is unset); the store is \fISESSION\fR
 with \fB.db\fR. A session file left by an older version is moved into the
 store at the next start and removed. With \fB\-\-no\-store\fR the login is
 kept here instead, encrypted with its own keychain key.

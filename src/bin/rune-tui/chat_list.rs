@@ -91,7 +91,8 @@ fn spawn_more_chats(
     mut after: Option<String>,
     known: HashSet<String>,
 ) {
-    tokio::spawn(async move {
+    let (report, lost) = (tx.clone(), AppEvent::MoreChats(Err(guard::LOST.into())));
+    guard::spawn(report, lost, async move {
         loop {
             let page = match client
                 .message_boxes_page(after.as_deref(), MORE_CHATS_PAGE, false)
@@ -1097,7 +1098,7 @@ mod tests {
         assert_eq!(a.list_rows(), vec![ListRow::Chat(1)], "the list stays filtered");
         assert!(screen(&mut a).contains("bra"));
         // Back in the list: in the search field again, the query as it was.
-        key(&mut a, KeyCode::Tab);
+        key(&mut a, KeyCode::BackTab);
         assert_eq!(a.key_context(), keymap::Ctx::ChatSearch);
         type_text(&mut a, "v");
         assert_eq!(a.chat_query, "brav");
@@ -1575,10 +1576,9 @@ mod tests {
         a.prefs.read_receipts = true;
         let s = screen(&mut a);
         assert!(s.contains("Chats · 1 unread") && s.contains("▲ 1 unread"), "{s}");
-        // Receipts off (the badge takes the space): " Chats " is never covered.
-        a.no_read_receipts_flag = true;
-        let s = screen(&mut a);
-        assert!(s.contains("╭ Chats ") && s.contains('▲'), "{s}");
+        // A narrow list shortens the label, never the title.
+        let s = screen_at(&mut a, 64, 30);
+        assert!(s.contains("Chats · 1 unread") && s.contains("▲ 1 "), "{s}");
     }
 
     #[test]

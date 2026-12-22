@@ -140,6 +140,16 @@ pub fn preview_of(m: &Message) -> String {
     describe(m, None).unwrap_or_default()
 }
 
+/// Chat-list summary of a stored message (an unsent one says so, as it does
+/// when the operation arrives live).
+pub fn preview_of_stored(sm: &StoredMessage) -> String {
+    if sm.unsent {
+        UNSENT_TEXT.into()
+    } else {
+        preview_of(&sm.message)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -13,7 +13,14 @@ const GAP_PAGES: usize = 4;
 /// recent page does not reach, page back to join them up; if that fails,
 /// the stored ones are dropped so the history never has a silent hole.
 pub fn spawn_history(client: Client, tx: mpsc::UnboundedSender<AppEvent>, store: Store, chat: String) {
-    tokio::spawn(async move {
+    let (report, lost) = (
+        tx.clone(),
+        AppEvent::Failed(
+            Job::History(chat.clone()),
+            format!("history failed: {}", guard::LOST),
+        ),
+    );
+    guard::spawn(report, lost, async move {
         let res = async {
             let mut msgs = client.recent_messages(&chat, 60).await?;
             msgs.reverse();
@@ -83,7 +90,8 @@ fn spawn_older(
     delivered: i64,
 ) {
     const PAGE: u32 = 50;
-    tokio::spawn(async move {
+    let (report, lost) = (tx.clone(), AppEvent::Older(chat.clone(), Vec::new(), false));
+    guard::spawn(report, lost, async move {
         match client.previous_messages(&chat, &id, delivered, PAGE).await {
             Ok(mut msgs) => {
                 msgs.reverse();
@@ -99,6 +107,74 @@ fn spawn_older(
                 let _ = tx.send(AppEvent::Status(format!("older messages failed: {e}")));
             }
         }
+    });
+}
+
+/// Stored messages tried per decryption retry pass.
+const DECRYPT_PAGE: usize = 100;
+
+/// Whether a failed decryption may succeed later: the key was not available
+/// yet, or fetching it failed transiently. Tampered, malformed or unsupported
+/// messages would fail forever and are not retried.
+pub fn retryable_kind(kind: Option<&rune::E2eeErrorKind>) -> bool {
+    use rune::E2eeErrorKind as Kind;
+    match kind {
+        Some(
+            Kind::Transient
+            | Kind::NoKeys
+            | Kind::MissingOwnKey { .. }
+            | Kind::NegotiationFailed { .. }
+            | Kind::PeerKeyUnavailable { .. },
+        ) => true,
+        Some(_) => false,
+        // Network/session failures before a key could be fetched.
+        None => true,
+    }
+}
+
+pub fn decryption_retryable(e: &rune::Error) -> bool {
+    retryable_kind(e.e2ee_kind())
+}
+
+/// Retry the stored messages of `chat` that are still sealed (or carry a
+/// decryption error). Keys may have arrived since they were stored; anything
+/// that opens goes back to the store and the screen.
+pub fn spawn_decrypt(client: Client, tx: mpsc::UnboundedSender<AppEvent>, store: Store, chat: String) {
+    let (report, lost) = (
+        tx.clone(),
+        AppEvent::Failed(
+            Job::Decrypt(chat.clone()),
+            format!("decryption retry failed: {}", guard::LOST),
+        ),
+    );
+    guard::spawn(report, lost, async move {
+        let c = chat.clone();
+        let rows = match store.run(move |s| s.undecrypted_messages(&c, DECRYPT_PAGE)).await {
+            Ok(rows) => rows,
+            Err(e) => {
+                return drop(tx.send(AppEvent::Failed(
+                    Job::Decrypt(chat),
+                    format!("decryption retry failed: {e}"),
+                )));
+            }
+        };
+        let full = rows.len() >= DECRYPT_PAGE;
+        let mut opened = Vec::new();
+        let mut waiting = false;
+        for sm in rows {
+            match client.decrypt_message(&sm.message).await {
+                Ok(m) => opened.push(m),
+                Err(e) => {
+                    waiting |= decryption_retryable(&e);
+                    tracing::debug!(message = %sm.message.id, "decryption retry: {e}");
+                }
+            }
+        }
+        // More to do when a key may still arrive, or when opening some of a
+        // full page moved the window: retrying a page nothing opened and
+        // nothing may open would only fetch the same rows again.
+        let more = waiting || (!opened.is_empty() && full);
+        let _ = tx.send(AppEvent::Decrypted(chat, opened, more));
     });
 }
 
@@ -140,9 +216,15 @@ impl App {
         self.jump_unread = has_unread;
         if !self.messages.contains_key(&mid) {
             let stored = self.store.messages(&mid, 200, None).unwrap_or_default();
+            let sealed = stored
+                .iter()
+                .any(|m| m.message.is_e2ee() || m.e2ee_error.is_some());
             if !stored.is_empty() {
                 self.messages
                     .insert(mid.clone(), stored.iter().filter_map(stored_to_ui).collect());
+            }
+            if sealed {
+                self.retry_decryption(&mid);
             }
         }
         if !self.read_marks.contains_key(&mid) {
@@ -191,6 +273,61 @@ impl App {
             last_seen: c.last_seen.clone(),
         };
         self.saved(self.store.upsert_chat(&row));
+    }
+
+    /// Take a chat's preview from `sm`, the chat's newest stored message,
+    /// unless the chat already points at a newer message (one the store does
+    /// not have yet). History in the store says more than a preview left from
+    /// when the message was only known sealed, or by an older rune: it is
+    /// decrypted, and its wording is the current one. The row is written back
+    /// so the preview survives a restart.
+    pub fn take_stored_preview(&mut self, chat: &str, sm: &StoredMessage) {
+        let text = preview_of_stored(sm);
+        let time = sm.message.created_time.unwrap_or(0);
+        let id = sm.message.id.clone();
+        let Some(c) = self.chats.iter_mut().find(|c| c.mid == chat) else {
+            return;
+        };
+        // A pending invitation has no messages: keep the invitation line.
+        if c.invited {
+            return;
+        }
+        let known = match c.last_id.as_deref() {
+            Some(last) => message_id_cmp(&id, last).is_ge(),
+            None if time > 0 => c.last_time == 0 || time >= c.last_time,
+            // A stored message with no time only fills a blank preview.
+            None => c.preview.is_empty(),
+        };
+        if !known {
+            return;
+        }
+        if c.preview == text && c.last_id.as_deref() == Some(id.as_str()) {
+            return;
+        }
+        c.preview = text.clone();
+        c.last_id = Some(id.clone());
+        c.last_time = c.last_time.max(time);
+        // Derived from the store, so a failed write only costs a recomputation.
+        let _ = self.store.update_chat(chat, |row| {
+            row.preview = text;
+            row.last_message_id = Some(id);
+            row.last_time = row.last_time.max(time);
+        });
+    }
+
+    /// The preview of one chat, from its stored history.
+    pub fn preview_from_store(&mut self, chat: &str) {
+        if let Ok(Some(sm)) = self.store.newest_message(chat) {
+            self.take_stored_preview(chat, &sm);
+        }
+    }
+
+    /// Every chat's preview, from what the store holds (at start-up, and when
+    /// the server's chat list is merged over it).
+    pub fn previews_from_store(&mut self) {
+        for (chat, sm) in self.store.newest_messages().unwrap_or_default() {
+            self.take_stored_preview(&chat, &sm);
+        }
     }
 
     /// Put the message line away with the open chat and bring back `to`'s.
@@ -541,9 +678,9 @@ mod tests {
             })
             .collect();
         a.messages.insert("Ua".into(), long);
-        assert!(!screen(&mut a).contains("newer messages below"));
+        assert!(!screen(&mut a).contains("newer messages"));
         a.scroll = 10;
-        assert!(screen(&mut a).contains("newer messages below · PgDn"));
+        assert!(screen(&mut a).contains("newer messages · PgDn"));
     }
 
     #[test]
@@ -666,5 +803,73 @@ mod tests {
             serde_json::from_value(serde_json::json!({"id": "7", "contentType": 0, "text": "hi"})).unwrap();
         assert!(to_ui(&text, None).unwrap().copyable());
         assert!(!to_ui(&text, Some("no key")).unwrap().copyable());
+    }
+
+    #[tokio::test]
+    async fn previews_come_from_stored_history() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .upsert_chat(&ChatRow {
+                mid: "Ua".into(),
+                preview: "🔒 [sealed]".into(),
+                last_message_id: Some("102".into()),
+                last_time: 3000,
+                ..Default::default()
+            })
+            .unwrap();
+        let msgs = [
+            at("100", "Ua", "Ume", 1000, "old"),
+            at("101", "Ua", "Ume", 2000, "hello"),
+            at("102", "Ua", "Ume", 3000, "see you"),
+        ];
+        store.put_messages("Ua", &msgs, None).unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut a = App::new(
+            Client::new(Config::default()).unwrap(),
+            "Ume".into(),
+            tx,
+            store.clone(),
+        );
+        a.no_read_receipts_flag = true;
+        assert_eq!(a.chats[0].preview, "see you", "history, not the stale row");
+        assert_eq!(
+            store.chat("Ua").unwrap().unwrap().preview,
+            "see you",
+            "written back for the next run"
+        );
+
+        // The server knows a message the store does not have: it wins.
+        a.on_event(AppEvent::Chats(vec![ChatEntry {
+            mid: "Ua".into(),
+            last_id: Some("103".into()),
+            last_time: 4000,
+            preview: "newer".into(),
+            ..Default::default()
+        }]));
+        assert_eq!(a.chats[0].preview, "newer");
+        assert_eq!(a.chats[0].last_id.as_deref(), Some("103"));
+    }
+
+    #[tokio::test]
+    async fn fetched_history_becomes_the_preview() {
+        let mut a = app();
+        a.chats[0].preview = "🔒 [sealed]".into();
+        let history = vec![
+            at("100", "Ua", "Ume", 1000, "old"),
+            at("101", "Ua", "Ume", 2000, "hello"),
+            at("102", "Ua", "Ume", 3000, "see you"),
+        ];
+        a.on_event(AppEvent::History("Ua".into(), history));
+        assert_eq!(a.chats[0].preview, "see you");
+        assert_eq!(a.chats[0].last_id.as_deref(), Some("102"));
+        assert_eq!(a.chats[0].last_time, 3000);
+    }
+
+    /// A message with a chosen time, for preview tests.
+    fn at(id: &str, from: &str, to: &str, t: i64, text: &str) -> Message {
+        serde_json::from_value(serde_json::json!({"id": id, "from": from, "to": to,
+            "toType": if to.starts_with('C') { 2 } else { 0 }, "contentType": 0, "text": text,
+            "createdTime": t.to_string()}))
+        .unwrap()
     }
 }

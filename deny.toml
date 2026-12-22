@@ -1,0 +1,24 @@
+# cargo-deny settings (https://embarkstudios.github.io/cargo-deny/). CI's
+# advisories workflow runs only the advisories check, against rune, plugin-sdk and
+# plugins/snippets; cargo-deny finds this file from each of their manifests.
+#
+# Locally: `cargo deny check advisories` (and `--manifest-path plugin-sdk/Cargo.toml`, …).
+
+[graph]
+# Every feature, so the store's SQLCipher/OpenSSL and the TUI's crates are checked too.
+all-features = true
+
+[advisories]
+# The RustSec advisory database (the default). Any vulnerability or unsound advisory
+# for a crate in a lockfile fails the check; unmaintained ones fail for rune's own
+# direct dependencies only; a yanked version is a warning.
+db-urls = ["https://github.com/RustSec/advisory-db"]
+yanked = "warn"
+unmaintained = "workspace"
+# An advisory that does not apply to rune, or that rune accepts for now, goes here
+# with the reason.
+ignore = [
+  # Not a vulnerability: chrono has no maintainer (all versions). rune uses it only for
+  # the TUI's local clock and date formatting; moving to jiff or time is its own change.
+  { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; TUI clock/formatting only, replacement tracked separately" },
+]
