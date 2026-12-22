@@ -95,7 +95,10 @@ is the typed API (`hmac`, Curve25519 keys, ECDH channels, V1/V2 Letter
 Sealing, keychain unwrap/export). The import mapping is specific to this wasm
 build — a new `ltsm.wasm` means re-deriving it. Byte-exactness is pinned by
 `tests/fixtures/hmac_vectors.json` (from `scripts/gen_hmac_vectors.js`, run
-against OkLine's Node bridge). After a trap, `invoke` drops emval handles
+against OkLine's Node bridge). `Ltsm::new` keeps the compiled module in
+`~/.cache/rune/ltsm.compiled` (`src/ltsm/cache.rs`): wasmtime runs that code unchecked, so it is loaded only
+from a 0600 file of this user whose checksums match the wasm and the code, read into memory first; anything
+else is compiled again and replaced. After a trap, `invoke` drops emval handles
 created during the call (C++ destructors never run).
 
 **Request path.** `Client` (cheap `Clone`, `Arc<Transport>`) → `Transport::call`:

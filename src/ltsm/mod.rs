@@ -14,6 +14,7 @@
 //! X-Hmac   = base64(new Hmac(key).digest(utf8(path + body)))
 //! ```
 
+mod cache;
 mod locate;
 mod runtime;
 
@@ -88,7 +89,8 @@ struct Classes {
 /// A running instance of `ltsm.wasm`.
 ///
 /// Not `Sync`: wrap it in a mutex to share it. Creating one compiles the
-/// module (a few hundred milliseconds in release builds), so reuse it.
+/// module (a few hundred milliseconds in release builds) unless [`Ltsm::new`]
+/// finds it compiled by an earlier run, so reuse it.
 pub struct Ltsm {
     rt: Runtime,
     classes: Classes,
@@ -135,19 +137,26 @@ impl fmt::Debug for Ltsm {
 
 impl Ltsm {
     /// Load the user's `ltsm.wasm` (see [`load_wasm`]) under the default extension origin.
+    ///
+    /// The compiled module is kept in rune's cache directory
+    /// ([`dirs::cache`](crate::dirs::cache)), readable by this user only, for the next run.
     pub fn new() -> Result<Self> {
         let wasm = load_wasm().map_err(|e| LtsmError(e.to_string()))?;
-        Self::with_origin(&wasm, DEFAULT_ORIGIN)
+        Self::start(&wasm, DEFAULT_ORIGIN, cache::default_path().as_deref())
     }
 
     /// Load a specific `ltsm.wasm` build for one of the known origins.
     pub fn with_origin(wasm: &[u8], origin: &str) -> Result<Self> {
+        Self::start(wasm, origin, None)
+    }
+
+    fn start(wasm: &[u8], origin: &str, compiled: Option<&std::path::Path>) -> Result<Self> {
         let token = ORIGIN_TOKENS
             .iter()
             .find(|(o, _)| *o == origin)
             .map(|(_, t)| *t)
             .ok_or_else(|| LtsmError(format!("no LTSM token for origin {origin}")))?;
-        let mut rt = Runtime::new(wasm, origin)?;
+        let mut rt = Runtime::new(wasm, origin, compiled)?;
         match rt.call_function("isAvailable", &[])? {
             Ret::Num(n) if n != 0.0 => {}
             _ => return Err(LtsmError("module reports not available".into())),

@@ -935,11 +935,15 @@ pub(crate) struct Runtime {
 }
 
 impl Runtime {
-    pub(crate) fn new(wasm: &[u8], origin: &str) -> WResult<Self> {
+    /// `compiled`: where the compiled module is kept between runs, if anywhere.
+    pub(crate) fn new(wasm: &[u8], origin: &str, compiled: Option<&std::path::Path>) -> WResult<Self> {
         let mut config = wasmtime::Config::new();
         config.cranelift_opt_level(wasmtime::OptLevel::Speed);
         let engine = Engine::new(&config)?;
-        let module = Module::new(&engine, wasm)?;
+        let module = match compiled {
+            Some(path) => super::cache::module(&engine, wasm, path)?,
+            None => Module::new(&engine, wasm)?,
+        };
         let mut linker = Linker::new(&engine);
         add_imports(&mut linker)?;
         let mut store = Store::new(&engine, Host::new(origin.to_owned()));

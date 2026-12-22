@@ -190,6 +190,7 @@ updating or uninstalling:
 | `~/.config/rune/keys.json`             | your keyboard shortcuts                                 |
 | `~/.config/rune/theme.json`            | your own colours, if you chose the custom theme         |
 | `~/.cache/rune/view/`                  | media you opened (pruned at start)                      |
+| `~/.cache/rune/ltsm.compiled`          | `ltsm.wasm` compiled for this machine, for a quick start (safe to delete) |
 
 (`$XDG_DATA_HOME`, `$XDG_CONFIG_HOME` and `$XDG_CACHE_HOME` move them; the
 `rune` folder in the data directory is created owner-only at the first start.) A session path
