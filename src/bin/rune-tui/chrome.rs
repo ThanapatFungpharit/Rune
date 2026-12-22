@@ -98,7 +98,7 @@ pub fn accent_pill(text: &str) -> Span<'static> {
 
 /// The warning pill (read receipts off, newer messages below).
 pub fn warn_pill(text: &str) -> Span<'static> {
-    pill(text, theme::t().on_warn, theme::warn_fill())
+    pill(text, theme::t().on_warn, theme::t().warn_fill)
 }
 
 /// An overlay title as a breadcrumb: the parts before the last ` › ` muted,

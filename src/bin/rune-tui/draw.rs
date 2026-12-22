@@ -2,6 +2,8 @@
 //! line, the media viewer and the status line, layered under any open
 //! overlay (`draw_layers`).
 
+use std::borrow::Cow;
+
 use crate::*;
 
 pub fn hhmm(ms: i64) -> String {
@@ -198,6 +200,16 @@ pub fn sender_color(mid: &str) -> Color {
         .bytes()
         .fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
     senders[(h as usize) % senders.len()]
+}
+
+/// A bubble whose rows are counted but not laid out yet (see `draw_conversation`).
+struct LaterBubble<'a> {
+    row: usize,
+    height: usize,
+    text: Cow<'a, str>,
+    max_w: usize,
+    mine: bool,
+    look: Look,
 }
 
 impl App {
@@ -548,10 +560,24 @@ impl App {
             None
         };
         let friends_start = list_rows.iter().position(|r| matches!(r, ListRow::Friend(_)));
+        // Where the list may scroll to: it stays, follows the selection or, having
+        // shrunk, ends at its last row. Rows beyond are only as high as the others.
+        let last = list_rows.len().saturating_sub(1);
+        let anchors = [self.list.offset(), selected.unwrap_or(0), last];
+        let may_show = |i: usize| anchors.iter().any(|a| a.abs_diff(i) <= rows);
         let mut items: Vec<ListItem> = list_rows
             .iter()
             .enumerate()
             .map(|(i, row)| {
+                if !may_show(i) {
+                    // Unnamed chats are looked up all the same.
+                    if let ListRow::Chat(chat_i) = row
+                        && self.known_name(&self.chats[*chat_i].mid).is_none()
+                    {
+                        self.name(&self.chats[*chat_i].mid);
+                    }
+                    return ListItem::new(vec![Line::default(); rows_h]);
+                }
                 let chat_i = match row {
                     ListRow::Chat(chat_i) => *chat_i,
                     ListRow::Friend(mid) => {
@@ -802,16 +828,12 @@ impl App {
         let mut head_avatars: Vec<(usize, u16, String)> = Vec::new();
         // Pictures asked for during layout, by row: placed once the window is known.
         let mut placed: Vec<(usize, MediaKey)> = Vec::new();
-        // Links per row: row index, right-aligned, row width, links.
-        let mut link_rows: Vec<(usize, bool, u16, Vec<LinkSpan>)> = Vec::new();
-        let mut push_bubble = |rows: &mut Vec<Row>, b: Vec<BubbleRow>| {
-            for (line, links) in b {
-                if !links.is_empty() {
-                    link_rows.push((rows.len(), mine_of(&line), line.width() as u16, links));
-                }
-                rows.push(Row::Text(line));
-            }
-        };
+        // Bubbles and quotes to lay out once the window is known, if they are in it:
+        // until then blank rows hold their place, so a frame costs what it shows
+        // and not what is loaded.
+        let mut later: Vec<LaterBubble> = Vec::new();
+        // Quotes: row, message index, width.
+        let mut later_quotes: Vec<(usize, usize, usize)> = Vec::new();
         let Some(chat) = self.open.clone() else {
             use keymap::{Cmd, Ctx};
             let key = Style::new().fg(theme::t().accent);
@@ -892,6 +914,7 @@ impl App {
         }
         let group_chat = MidType::of(&chat) != MidType::User;
         let read_state = self.read_state(&chat);
+        let readers = reading::ReaderCount::new(&read_state);
         let selecting = self.focus == Focus::Messages && self.viewer.is_none();
         let unread_index = self.unread_index(&chat, msgs);
         let mut unread_row = None;
@@ -950,8 +973,7 @@ impl App {
             // Time and read marks beside the bubble.
             let mut meta = Vec::new();
             if mine && !m.id.is_empty() && !m.unsent {
-                let n = readers_in(&read_state, &m.id).len();
-                let read = match (n, group_chat) {
+                let read = match (readers.of(&m.id), group_chat) {
                     (0, _) => None,
                     (_, false) => Some("✓ Read ".to_owned()),
                     (n, true) => Some(format!("✓ Read by {n} ")),
@@ -962,14 +984,15 @@ impl App {
             }
             meta.push(Span::styled(clock(m.time), theme::muted()));
             let marker = selected.then(|| Style::new().fg(t.accent).bold());
+            // Text on a fill brings its own colour: the terminal's may not suit it.
             let fill = if m.unsent {
                 theme::muted().italic()
             } else if selected {
-                Style::new().bg(t.surface_hi)
+                Style::new().fg(t.text).bg(t.surface_hi)
             } else if mine {
-                Style::new().bg(t.accent_soft)
+                Style::new().fg(t.text).bg(t.accent_soft)
             } else {
-                Style::new().bg(t.surface)
+                Style::new().fg(t.text).bg(t.surface)
             };
             let look = Look { fill, marker, meta };
             let plain = Look {
@@ -978,24 +1001,23 @@ impl App {
             };
             // Bubbles leave room for the meta beside them.
             let bubble_w = layout::bubble_width(width).min(width.saturating_sub(look.meta_w() + 1));
-            let quote_w = bubble_w.saturating_sub(4);
-            let quote = match &m.reply_to {
-                Some(id) => Some(format!(
-                    "↩ {}",
-                    self.quote_line(msgs.iter().find(|q| q.id == *id), quote_w)
-                )),
-                None if m.forwarded => Some("↪ Forwarded".to_owned()),
-                None => None,
-            };
-            if let Some(q) = quote {
-                let q = Span::styled(q, theme::muted().italic());
-                let line = if mine {
-                    Line::from(vec![q, Span::raw(" ")])
-                } else {
-                    Line::from(vec![Span::raw("  "), q])
-                };
-                rows.push(Row::Text(place(line)));
+            if m.reply_to.is_some() || m.forwarded {
+                later_quotes.push((rows.len(), i, bubble_w.saturating_sub(4)));
+                rows.push(Row::Pad);
             }
+            let mut push_bubble = |rows: &mut Vec<Row>, text, look: &Look| {
+                let text: Cow<str> = text;
+                let (row, height) = (rows.len(), bubble_height(&text, bubble_w));
+                rows.extend((0..height).map(|_| Row::Pad));
+                later.push(LaterBubble {
+                    row,
+                    height,
+                    text,
+                    max_w: bubble_w,
+                    mine,
+                    look: look.clone(),
+                });
+            };
             let mut thumb = None;
             if m.is_visual() && (self.prefs.auto_pictures || self.thumbs.contains_key(&m.id)) {
                 match self.thumbs.get(&m.id) {
@@ -1030,18 +1052,15 @@ impl App {
                     }
                     let mut meta_shown = false;
                     if m.raw.as_ref().is_some_and(|r| media_type(r) == ct::VIDEO) {
-                        let mut text = m.text.clone();
+                        let mut text = Cow::Borrowed(m.text.as_str());
                         if selected {
-                            text.push_str("   ⏎ play");
+                            text.to_mut().push_str("   ⏎ play");
                         }
-                        push_bubble(&mut rows, bubble(&text, bubble_w, mine, &look));
+                        push_bubble(&mut rows, text, &look);
                         meta_shown = true;
                     }
                     for code in self.qr.get(&m.id).into_iter().flatten() {
-                        push_bubble(
-                            &mut rows,
-                            bubble(&format!("▣ QR  {code}"), bubble_w, mine, &plain),
-                        );
+                        push_bubble(&mut rows, format!("▣ QR  {code}").into(), &plain);
                     }
                     if !meta_shown {
                         // Under the picture: the selection bar, a note, the meta.
@@ -1069,21 +1088,21 @@ impl App {
                     }
                 }
                 _ => {
-                    let mut text = m.text.clone();
+                    let mut text = Cow::Borrowed(m.text.as_str());
                     if matches!(self.thumbs.get(&m.id), Some(Load::Loading))
                         || self.media.is_waiting(&MediaKey::Thumb(m.id.clone()))
                     {
-                        text.push_str(" …");
+                        text.to_mut().push_str(" …");
                     }
                     if selected && m.plays() {
-                        text.push_str("   ⏎ play · v view · s save");
+                        text.to_mut().push_str("   ⏎ play · v view · s save");
                     } else if selected && m.media_kind().is_some() {
-                        text.push_str("   ⏎ view · s save · o open");
+                        text.to_mut().push_str("   ⏎ view · s save · o open");
                     }
                     if selected && m.media_kind().is_none() && !links::find_links(&text).is_empty() {
-                        text.push_str("   ⏎/u open link");
+                        text.to_mut().push_str("   ⏎/u open link");
                     }
-                    push_bubble(&mut rows, bubble(&text, bubble_w, mine, &look));
+                    push_bubble(&mut rows, text, &look);
                 }
             }
             if !m.reactions.is_empty() && !m.unsent {
@@ -1125,7 +1144,10 @@ impl App {
             for (r, _) in placed.iter_mut() {
                 *r += pad;
             }
-            for (r, _, _, _) in link_rows.iter_mut() {
+            for b in later.iter_mut() {
+                b.row += pad;
+            }
+            for (r, _, _) in later_quotes.iter_mut() {
                 *r += pad;
             }
             for (s0, s1) in spans.iter_mut() {
@@ -1161,6 +1183,38 @@ impl App {
         self.scroll = self.scroll.min(max_scroll);
 
         let start = total.saturating_sub(height + self.scroll);
+        let window = start..start + height;
+        // Links per row: row index, right-aligned, row width, links.
+        let mut link_rows: Vec<(usize, bool, u16, Vec<LinkSpan>)> = Vec::new();
+        for b in later {
+            if b.row >= window.end || b.row + b.height <= window.start {
+                continue;
+            }
+            let lines = bubble(&b.text, b.max_w, b.mine, &b.look);
+            debug_assert_eq!(lines.len(), b.height);
+            for (row, (line, links)) in (b.row..).zip(lines) {
+                if !links.is_empty() {
+                    link_rows.push((row, b.mine, line.width() as u16, links));
+                }
+                rows[row] = Row::Text(line);
+            }
+        }
+        for (row, i, max_w) in later_quotes {
+            if !window.contains(&row) {
+                continue;
+            }
+            let m = &msgs[i];
+            let quote = match &m.reply_to {
+                Some(id) => format!("↩ {}", self.quote_line(msgs.iter().find(|q| q.id == *id), max_w)),
+                None => "↪ Forwarded".to_owned(),
+            };
+            let quote = Span::styled(quote, theme::muted().italic());
+            rows[row] = Row::Text(if m.from == self.me {
+                Line::from(vec![quote, Span::raw(" ")]).right_aligned()
+            } else {
+                Line::from(vec![Span::raw("  "), quote])
+            });
+        }
         self.at_top = start == 0 && !msgs.is_empty();
         for (r, key) in &placed {
             self.media.nearer(key, rows_away(*r, start, height));
@@ -1553,5 +1607,121 @@ mod tests {
         a.on_event(AppEvent::Panicked);
         assert!(a.status.contains("background"));
         assert!(a.needs_clear);
+    }
+
+    /// Only what is in the window is laid out: scrolled anywhere, it must show the
+    /// same rows as a terminal tall enough for the whole conversation.
+    #[test]
+    fn a_scrolled_window_shows_the_rows_of_the_whole_conversation() {
+        let mut a = app();
+        let template = a.messages["Ua"][0].clone();
+        let texts = [
+            "short",
+            "a longer message that wraps over a few rows because it does not fit the bubble at all",
+            "น้ำท่วมทำนากำนัน\nsecond line https://example.com/a/b?c=d and more after it",
+        ];
+        let msgs = (0..60)
+            .map(|i| UiMsg {
+                id: (100 + i).to_string(),
+                from: if i % 5 < 2 { "Ume" } else { "Ub" }.into(),
+                time: 1_700_000_000_000 + i as i64 * 25_000,
+                text: texts[i % 3].into(),
+                reply_to: (i % 7 == 3).then(|| (100 + i - 2).to_string()),
+                forwarded: i % 11 == 5,
+                ..template.clone()
+            })
+            .collect();
+        a.messages.insert("Ua".into(), msgs);
+        a.open_chat("Ua".into());
+        a.focus = Focus::Messages;
+        // One of someone else's, one of ours.
+        for selected in [4, 21] {
+            a.sel = Some(selected);
+            let mut rows_at = |height: u16, scroll: usize| {
+                a.scroll = scroll;
+                a.follow_sel = false;
+                let mut term =
+                    ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, height)).unwrap();
+                term.draw(|f| a.draw(f)).unwrap();
+                let (conv, buf) = (a.hit.conv, term.backend().buffer().clone());
+                let rows: Vec<Vec<_>> = conv
+                    .rows()
+                    .map(|r| r.positions().map(|p| buf[p].clone()).collect())
+                    .collect();
+                let links: Vec<_> = a
+                    .hit
+                    .links
+                    .iter()
+                    .map(|(r, u)| (r.x, r.y - conv.y, u.clone()))
+                    .collect();
+                (rows, links, a.scroll)
+            };
+            let (whole, whole_links, _) = rows_at(600, 0);
+            for scroll in (0..200).step_by(7) {
+                let (window, links, scroll) = rows_at(24, scroll);
+                // Both end with the newest message. Scrolled up, the last row says so.
+                let start = whole.len() - window.len() - scroll;
+                let shown = window.len() - usize::from(scroll > 0);
+                assert!(
+                    window[..shown] == whole[start..start + shown],
+                    "scrolled {scroll} rows up"
+                );
+                let expected: Vec<_> = whole_links
+                    .iter()
+                    .filter(|l| (start..start + window.len()).contains(&(l.1 as usize)))
+                    .map(|(x, y, u)| (*x, y - start as u16, u.clone()))
+                    .collect();
+                assert_eq!(links, expected);
+            }
+        }
+    }
+
+    /// Time per frame with much loaded: `cargo test --release --features tui
+    /// --bin rune-tui frame_speed -- --ignored --nocapture`.
+    #[tokio::test]
+    #[ignore = "benchmark"]
+    async fn frame_speed() {
+        let texts = [
+            "ok, see you there",
+            "ไปกินข้าวกันไหม น้ำท่วมที่ร้านกาแฟหรือเปล่า จะได้ไปที่อื่นแทน",
+            "the plan is at https://example.com/plans/2026?week=3 and it is long enough to wrap over rows",
+            "haha 😂",
+        ];
+        for (messages, chats) in [(200, 50), (2000, 50), (200, 1000)] {
+            let mut a = app();
+            for i in 0..chats {
+                let mid = format!("U{i:032x}");
+                a.names.insert(mid.clone(), format!("Friend number {i}"));
+                a.chats.push(ChatEntry {
+                    mid,
+                    preview: texts[i % texts.len()].into(),
+                    last_time: 1_700_000_000_000,
+                    ..Default::default()
+                });
+            }
+            let template = a.messages["Ua"][0].clone();
+            let msgs = (0..messages)
+                .map(|i| UiMsg {
+                    id: (1_000_000 + i).to_string(),
+                    from: if i % 3 == 0 { "Ume" } else { "Ub" }.into(),
+                    time: 1_700_000_000_000 + i as i64 * 40_000,
+                    text: texts[i % texts.len()].into(),
+                    ..template.clone()
+                })
+                .collect();
+            a.messages.insert("Ua".into(), msgs);
+            a.open_chat("Ua".into());
+            let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 50)).unwrap();
+            term.draw(|f| a.draw(f)).unwrap();
+            let started = std::time::Instant::now();
+            let frames = 100;
+            for _ in 0..frames {
+                term.draw(|f| a.draw(f)).unwrap();
+            }
+            println!(
+                "{messages} messages, {chats} chats: {:?} per frame",
+                started.elapsed() / frames
+            );
+        }
     }
 }

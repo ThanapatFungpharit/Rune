@@ -24,10 +24,8 @@ target=${TARGET:-$(rustc -vV | sed -n 's/^host: //p')}
 [ -n "$target" ] || { echo "dist.sh: cannot tell the target (is rustc installed?)" >&2; exit 1; }
 name=rune-tui-$target
 
-# Without debug symbols, stripped by the linker so a macOS build keeps a valid
-# ad-hoc signature. Exported: `make install` builds again and must not switch
-# back to the unstripped binary cargo also keeps.
-export CARGO_PROFILE_RELEASE_STRIP=symbols
+# Built with Cargo.toml's `dist` profile, whose symbols the linker strips, so a
+# macOS build keeps a valid ad-hoc signature.
 
 # "<hash>  <file>" whichever tool there is (Git Bash's sha256sum would write "*<file>").
 checksum() { # checksum DIR FILE
@@ -43,8 +41,8 @@ case $target in
 *-windows-msvc)
     # No `make install` here (no install(1), no man page or desktop entry on Windows).
     export RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+crt-static"
-    cargo build --release --locked --features tui --bin rune-tui ${TARGET:+--target "$TARGET"}
-    bin=target/${TARGET:+$TARGET/}release/rune-tui.exe
+    cargo build --profile dist --locked --features tui --bin rune-tui ${TARGET:+--target "$TARGET"}
+    bin=target/${TARGET:+$TARGET/}dist/rune-tui.exe
     stage=$(mktemp -d)
     trap 'rm -rf "$stage"' EXIT
     trap 'exit 130' INT

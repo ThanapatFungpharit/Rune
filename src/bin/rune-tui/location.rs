@@ -20,6 +20,8 @@ impl Coordinates {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LocationError {
+    /// Only the Linux location portal asks for permission.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     PermissionDenied,
     Unavailable(String),
     Failed(String),

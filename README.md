@@ -188,7 +188,9 @@ updating or uninstalling:
 | `~/.local/share/rune/accounts/<name>/session.db` | that account's login (tokens, Letter Sealing keys), messages, contacts, settings; encrypted, key in the system keychain (`0600`) |
 | `~/.local/share/rune/plugins/`         | plugins                                                 |
 | `~/.config/rune/keys.json`             | your keyboard shortcuts                                 |
+| `~/.config/rune/theme.json`            | your own colours, if you chose the custom theme         |
 | `~/.cache/rune/view/`                  | media you opened (pruned at start)                      |
+| `~/.cache/rune/ltsm.compiled`          | `ltsm.wasm` compiled for this machine, for a quick start (safe to delete) |
 
 (`$XDG_DATA_HOME`, `$XDG_CONFIG_HOME` and `$XDG_CACHE_HOME` move them; the
 `rune` folder in the data directory is created owner-only at the first start.) The
@@ -203,8 +205,8 @@ start and is removed (with `--no-store` the login stays in `session.json`).
 On Windows account sessions and stores live in
 `%LOCALAPPDATA%\rune\accounts\<name>\`; plugins and `ltsm.wasm` live in
 `%LOCALAPPDATA%\rune\`, and opened media in `%LOCALAPPDATA%\rune\cache\view\`.
-Shortcuts live in
-`%APPDATA%\rune\keys.json`; downloads go to `%USERPROFILE%\Downloads\rune`.
+Shortcuts and your own
+colours live in `%APPDATA%\rune\` (`keys.json`, `theme.json`); downloads go to `%USERPROFILE%\Downloads\rune`.
 Windows has no `0600`: the session's key is in Credential Manager, and the
 session file and the store are protected by your profile folder's permissions
 (you, SYSTEM and administrators), so keep them there.
@@ -563,7 +565,7 @@ or off; message text; groups; muted chats never notify; a test button; a 1:1 cha
 is titled with the sender, a group with the group and `Sender: text` / `Sender sent a photo`,
 with the sender's profile picture as the icon under `notify-send`; a Windows toast through `powershell.exe` on Windows), then LINE's own notification
 switches (they apply to your phone too); *Chats* (read receipts, automatic pictures, inline picture size,
-colour theme: automatic, dark or light, pin lists); *Shortcuts* (every screen's keys, each
+colour theme: automatic, dark, light or custom, pin lists; see below); *Shortcuts* (every screen's keys, each
 changeable; see above); *Account* (display name, status message,
 your profile page); *Plugins* (every installed plugin and its state, and installing from Git;
 `Enter` opens a plugin's page, `Esc` comes back); *Storage* (database path,
@@ -571,6 +573,28 @@ counts, stream position, clear local data). Clearing deletes the stored chats
 and messages from the database file itself (SQLite `secure_delete` plus a
 log checkpoint) and empties `~/.cache/rune/view/`; what you saved to
 Downloads stays.
+
+**Your own colours**: set *Settings › Chats › Colour theme* to *Custom*. The
+first time, rune writes `~/.config/rune/theme.json` with the colours of the
+automatic theme; edit it, then choose *Read theme.json again* (it is also read
+at start). rune never writes over the file, and Settings lists what in it could
+not be used. A role you leave out comes from `base` (`dark`, `light` or `auto`):
+
+```json
+{
+  "base": "dark",
+  "accent": "#ff79c6",
+  "accent_soft": "#44304a",
+  "link": "light blue",
+  "text": "reset"
+}
+```
+
+The roles are `text`, `muted`, `border`, `accent`, `on_accent`, `accent_soft`,
+`surface`, `surface_hi`, `link`, `warn`, `warn_fill`, `on_warn`, `danger`,
+`on_danger`, `draft`, and the lists `senders` (6 colours) and `tiles` (8). A
+colour is `#rrggbb`, a terminal colour's name or number (0–255), or `reset` (the
+terminal's own). The page background is always the terminal's.
 
 Opening a chat marks it as read (others see the read receipt) unless you
 pass `--no-read-receipts` or turn read receipts off (`Ctrl-r` anywhere, or in

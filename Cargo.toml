@@ -38,10 +38,21 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", optional = true, default-features = false, features = ["env-filter", "fmt", "std"] }
 unicode-width = { version = "0.2.3", optional = true }
 url = "2.5.9"
-wasmtime = { version = "50.0.4", default-features = false, features = ["cranelift", "runtime", "std", "parallel-compilation"] }
+wasmtime = { version = "50.0.5", default-features = false, features = ["cranelift", "runtime", "std", "parallel-compilation"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { version = "0.14.2", default-features = false, features = ["location", "tokio"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
+# The profile of installed and released binaries (`make`, `make install`, `make dist`):
+# smaller and a little faster, but slow to build; `cargo build --release` stays quick.
+[profile.dist]
+inherits = "release"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
 
 # Cranelift compiling the 2.3 MB ltsm.wasm is very slow unoptimized; build
 # dependencies with optimizations even in dev profiles.

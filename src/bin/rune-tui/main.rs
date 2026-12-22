@@ -191,7 +191,6 @@ use overlays::{albums, attach, find, modal, plugin_ui, profile, settings, shortc
 use piccache::PicCache;
 use picture::{Layer, Picture};
 use profile::{ProfileAction, ProfileData, ProfileLoaded};
-use reading::readers_in;
 use receipts::Receipts;
 use retry::{Job, RetryQueue};
 use rune::keychain::{Keychain as _, SystemKeychain};
@@ -207,7 +206,7 @@ use settings::{NotifyMode, Prefs};
 use sync::{parse_boxes, spawn_chat_list, spawn_stream};
 use terminal::{STATUS_ERROR_KEEP, STATUS_KEEP, shift_enter_key, start};
 use text::{
-    BubbleRow, LinkSpan, Look, bubble, cell_safe, ellipsize, joins_previous, letter_start, mine_of,
+    LinkSpan, Look, bubble, bubble_height, cell_safe, ellipsize, joins_previous, letter_start,
     split_spacing_marks, wrap,
 };
 use tokio::sync::mpsc;
@@ -525,6 +524,10 @@ struct App {
     key_problems: Vec<String>,
     /// The file the shortcuts are also kept in (`keys.json`), if any.
     keys_file: Option<shortcuts::KeysFile>,
+    /// The user's own theme (`theme.json`), if there is a place for it.
+    theme_file: Option<PathBuf>,
+    /// What in it could not be used (shown in Settings › Chats).
+    theme_problems: Vec<String>,
     /// The last search in a chat: (chat, query), offered again there.
     last_find: Option<(String, String)>,
     /// The open overlay, if any.
@@ -801,6 +804,8 @@ impl App {
             default_keys: false,
             key_problems,
             keys_file: None,
+            theme_file: None,
+            theme_problems: Vec::new(),
             last_find: None,
             modal: None,
             modal_parent: None,

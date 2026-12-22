@@ -80,7 +80,7 @@ jobs:
         if: runner.os != 'Windows'
         shell: bash
         run: |
-          bin=target/release/rune-tui
+          bin=target/dist/rune-tui
           if [ "$RUNNER_OS" = Linux ]; then
             echo "newest glibc symbol: $(objdump -T "$bin" | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -n 1)"
             ldd "$bin"
@@ -94,7 +94,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: bash
         run: |
-          bin=target/release/rune-tui.exe
+          bin=target/dist/rune-tui.exe
           ls -l "$bin"
           # DLL names in the import table (and any other strings that look like one).
           dlls=$(grep -aoiE '[a-z0-9_.-]+\.dll' "$bin" | sort -uf)

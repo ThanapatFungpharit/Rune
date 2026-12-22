@@ -220,6 +220,8 @@ enum RowAct {
     LookupAddresses,
     ThumbSize,
     Theme,
+    /// Read `theme.json` again (after editing it by hand).
+    ReloadTheme,
     DisplayName,
     StatusMessage,
     ClearCache,
@@ -366,7 +368,7 @@ impl App {
                 } else {
                     on_off(p.read_receipts)
                 };
-                vec![
+                let mut rows = vec![
                     ("Send read receipts".into(), receipts, RowAct::ReadReceipts),
                     (
                         "Load pictures automatically".into(),
@@ -384,6 +386,20 @@ impl App {
                         RowAct::ThumbSize,
                     ),
                     ("Colour theme".into(), p.theme.label().into(), RowAct::Theme),
+                ];
+                if p.theme == theme::ThemeMode::Custom {
+                    if let Some(file) = &self.theme_file {
+                        let file = shortcuts::shown(file);
+                        rows.push(("Read theme.json again".into(), "↵".into(), RowAct::ReloadTheme));
+                        rows.push(note(&format!("Your colours are in {file}.")));
+                    }
+                    rows.extend(
+                        self.theme_problems
+                            .iter()
+                            .map(|p| note(&format!("Not used: {p}"))),
+                    );
+                }
+                rows.extend([
                     (
                         "Pin lists…".into(),
                         self.store
@@ -402,7 +418,8 @@ impl App {
                         String::new(),
                         RowAct::None,
                     ),
-                ]
+                ]);
+                rows
             }
             Tab::Shortcuts => {
                 let mut rows = Vec::new();
@@ -674,7 +691,15 @@ impl App {
             }
             RowAct::Theme => {
                 self.prefs.theme = self.prefs.theme.next();
-                theme::apply(self.prefs.theme);
+                if self.prefs.theme == theme::ThemeMode::Custom {
+                    self.status = self.read_theme_file();
+                } else {
+                    theme::apply(self.prefs.theme);
+                }
+            }
+            RowAct::ReloadTheme => {
+                self.status = self.read_theme_file();
+                return;
             }
             RowAct::DisplayName | RowAct::StatusMessage => {
                 let (name, status) = match &self.my_profile {
@@ -836,7 +861,7 @@ mod tests {
             notify_preview: false,
             read_receipts: false,
             thumb_size: 1,
-            theme: theme::ThemeMode::Light,
+            theme: theme::ThemeMode::Custom,
             ..Prefs::default()
         };
         p.save(&store);

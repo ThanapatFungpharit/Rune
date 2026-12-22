@@ -1,6 +1,6 @@
 # Build and install rune-tui like any other program.
 #
-#   make                         # release build (target/release/rune-tui)
+#   make                         # optimised build (target/dist/rune-tui; slow, see [profile.dist])
 #   make install                 # into ~/.local (no root needed)
 #   sudo make install PREFIX=/usr/local
 #   make uninstall               # same PREFIX as the install
@@ -27,9 +27,9 @@ APPDIR  := $(DATADIR)/applications
 ICONDIR := $(DATADIR)/icons/hicolor/scalable/apps
 
 ifeq ($(TARGET),)
-BIN := target/release/rune-tui
+BIN := target/dist/rune-tui
 else
-BIN := target/$(TARGET)/release/rune-tui
+BIN := target/$(TARGET)/dist/rune-tui
 endif
 
 .PHONY: all build install uninstall dist check clean
@@ -37,7 +37,7 @@ endif
 all: build
 
 build:
-	$(CARGO) build --release --locked --features tui --bin rune-tui $(if $(TARGET),--target $(TARGET))
+	$(CARGO) build --profile dist --locked --features tui --bin rune-tui $(if $(TARGET),--target $(TARGET))
 
 # Builds first (cargo skips it when nothing changed), except as root with a
 # binary already built: `sudo make install` after `make` never runs cargo as root.

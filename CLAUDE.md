@@ -14,7 +14,7 @@ vs. mock-tested.
 
 ```sh
 cargo build                                    # library + CLI example
-cargo build --release --features tui --bin rune-tui
+cargo build --release --features tui --bin rune-tui   # quick to rebuild; shipped builds use the slower `dist` profile
 cargo clippy --all-targets --features tui      # kept at zero warnings
 cargo fmt                                      # rustfmt.toml: max_width = 110
 cargo test --features tui                      # unit, mock-gateway, UI (no network, no ltsm.wasm: FakeSigner)
@@ -26,7 +26,7 @@ cargo test --features tui plugins::            # plugin host: discovery, lifecyc
 (cd plugins/snippets && cargo test)            # the sample plugin's logic, natively
 (cd vendor/crossterm && cargo test --lib --features event-stream --target-dir ../../target/vendor modify_other_keys)  # rune's crossterm patch
 scripts/plugin.sh build plugins/snippets       # rebuild snippets.wasm (host tests use it; needs wasm32-unknown-unknown)
-make install [PREFIX=~/.local] [DESTDIR=]      # rune-tui + man page + desktop entry + icon (packaging/); make uninstall
+make install [PREFIX=~/.local] [DESTDIR=]      # `dist` profile (thin LTO, stripped; target/dist): rune-tui + man page + desktop entry + icon (packaging/); make uninstall
 make dist                                      # scripts/dist.sh: dist/rune-tui-<target>.tar.gz + .sha256 (stripped)
 make check                                     # all of the above checks: fmt, clippy, every crate's tests
 ./install.sh --archive dist/rune-tui-<target>.tar.gz --prefix /tmp/p   # the prebuilt installer, offline; --uninstall
@@ -104,7 +104,10 @@ is the typed API (`hmac`, Curve25519 keys, ECDH channels, V1/V2 Letter
 Sealing, keychain unwrap/export). The import mapping is specific to this wasm
 build — a new `ltsm.wasm` means re-deriving it. Byte-exactness is pinned by
 `tests/fixtures/hmac_vectors.json` (from `scripts/gen_hmac_vectors.js`, run
-against OkLine's Node bridge). After a trap, `invoke` drops emval handles
+against OkLine's Node bridge). `Ltsm::new` keeps the compiled module in
+`~/.cache/rune/ltsm.compiled` (`src/ltsm/cache.rs`): wasmtime runs that code unchecked, so it is loaded only
+from a 0600 file of this user whose checksums match the wasm and the code, read into memory first; anything
+else is compiled again and replaced. After a trap, `invoke` drops emval handles
 created during the call (C++ destructors never run).
 
 **Request path.** `Client` (cheap `Clone`, `Arc<Transport>`) → `Transport::call`:
@@ -254,7 +257,7 @@ bar each, `chrome::divider` between them, `chrome::rule`/pills — and every ove
 with `chrome::overlay`: breadcrumb title, keys on the bottom edge, one column of padding; messages
 are filled bubbles (`Look`: fill, selection bar, time/read meta beside the last row), grouped per
 sender within `GROUP_GAP_MS`, with day separators and short conversations anchored to the bottom), as do `cli`, `clipboard` (`c` copies a text message: `wl-copy`/`xclip`/`xsel`/`pbcopy`,
-else OSC 52; under `cfg(test)` into `clipboard::COPIED`), `notice`, `receipts`, `retry` and `theme` (every colour by role — `theme::t().accent`, `theme::muted()` — dark and light palettes, Auto from `COLORFGBG`, xterm-256 fallback without `COLORTERM=truecolor`; never hard-code a `Color` in drawing code). Child modules `use crate::*` and `main.rs` re-imports each by
+else OSC 52; under `cfg(test)` into `clipboard::COPIED`), `notice`, `receipts`, `retry` and `theme` (every colour by role — `theme::t().accent`, `theme::muted()` — dark and light palettes, Auto from `COLORFGBG`, xterm-256 fallback without `COLORTERM=truecolor`; `ThemeMode::Custom` is the user's `theme.json` in the config dir, roles over a base palette, written once by `App::read_theme_file` and never over — a new role goes in `theme::ROLES` and the README; never hard-code a `Color` in drawing code). Child modules `use crate::*` and `main.rs` re-imports each by
 its short name, so `picture::…`, `modal::…` paths work everywhere. Single `App` state
 driven by a `tokio::select!` over crossterm events and an `mpsc` of `AppEvent`s;
 all network work runs in spawned tasks that post results back. A failed load posts
@@ -352,7 +355,11 @@ chat is opened, and filtering never pages older chats by itself (`↓` past the 
 and file previews by bytes (LRU, never what the last two frames drew); thumbnails
 are shrunk to what the largest thumbnail size shows. Albums read only type-16 posts (`Store::album_posts`, indexed) and
 `view_message` loads just the stretch up to the
-photo (`Store::messages_from`). Start-up builds the UI from
+photo (`Store::messages_from`). A frame costs what it shows, not what is loaded: `draw_conversation` only counts
+the rows of bubbles (`text::bubble_height`, which must agree with `bubble`) and quotes, and lays out those in
+the window (`LaterBubble`); `draw_chats` builds only entries the list may scroll to; `run` handles `AppEvent`s
+already waiting (up to `EVENT_BATCH`) before one frame. Benchmark: `cargo test --release --features tui --bin
+rune-tui frame_speed -- --ignored --nocapture`. Start-up builds the UI from
 the store (`App::new`), then merges `getMessageBoxes` (chats whose newest id
 is not stored become `stale` and are fetched on open) and replays the stream
 from the stored revision. Each chat keeps its own draft (`App::drafts`, stored as
