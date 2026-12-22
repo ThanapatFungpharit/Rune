@@ -14,7 +14,7 @@ vs. mock-tested.
 
 ```sh
 cargo build                                    # library + CLI example
-cargo build --release --features tui --bin rune-tui
+cargo build --release --features tui --bin rune-tui   # quick to rebuild; shipped builds use the slower `dist` profile
 cargo clippy --all-targets --features tui      # kept at zero warnings
 cargo fmt                                      # rustfmt.toml: max_width = 110
 cargo test --features tui                      # unit, mock-gateway, UI (no network, no ltsm.wasm: FakeSigner)
@@ -26,7 +26,7 @@ cargo test --features tui plugins::            # plugin host: discovery, lifecyc
 (cd plugins/snippets && cargo test)            # the sample plugin's logic, natively
 (cd vendor/crossterm && cargo test --lib --features event-stream --target-dir ../../target/vendor modify_other_keys)  # rune's crossterm patch
 scripts/plugin.sh build plugins/snippets       # rebuild snippets.wasm (host tests use it; needs wasm32-unknown-unknown)
-make install [PREFIX=~/.local] [DESTDIR=]      # rune-tui + man page + desktop entry + icon (packaging/); make uninstall
+make install [PREFIX=~/.local] [DESTDIR=]      # `dist` profile (thin LTO, stripped; target/dist): rune-tui + man page + desktop entry + icon (packaging/); make uninstall
 make dist                                      # scripts/dist.sh: dist/rune-tui-<target>.tar.gz + .sha256 (stripped)
 make check                                     # all of the above checks: fmt, clippy, every crate's tests
 ./install.sh --archive dist/rune-tui-<target>.tar.gz --prefix /tmp/p   # the prebuilt installer, offline; --uninstall

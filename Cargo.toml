@@ -43,6 +43,14 @@ wasmtime = { version = "50.0.1", default-features = false, features = ["cranelif
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
 
+# The profile of installed and released binaries (`make`, `make install`, `make dist`):
+# smaller and a little faster, but slow to build; `cargo build --release` stays quick.
+[profile.dist]
+inherits = "release"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
 # Cranelift compiling the 2.3 MB ltsm.wasm is very slow unoptimized; build
 # dependencies with optimizations even in dev profiles.
 [profile.dev.package."*"]
