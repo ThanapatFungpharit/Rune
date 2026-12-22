@@ -329,7 +329,11 @@ chat is opened, and filtering never pages older chats by itself (`↓` past the 
 and file previews by bytes (LRU, never what the last two frames drew); thumbnails
 are shrunk to what the largest thumbnail size shows. Albums read only type-16 posts (`Store::album_posts`, indexed) and
 `view_message` loads just the stretch up to the
-photo (`Store::messages_from`). Start-up builds the UI from
+photo (`Store::messages_from`). A frame costs what it shows, not what is loaded: `draw_conversation` only counts
+the rows of bubbles (`text::bubble_height`, which must agree with `bubble`) and quotes, and lays out those in
+the window (`LaterBubble`); `draw_chats` builds only entries the list may scroll to; `run` handles `AppEvent`s
+already waiting (up to `EVENT_BATCH`) before one frame. Benchmark: `cargo test --release --features tui --bin
+rune-tui frame_speed -- --ignored --nocapture`. Start-up builds the UI from
 the store (`App::new`), then merges `getMessageBoxes` (chats whose newest id
 is not stored become `stale` and are fetched on open) and replays the stream
 from the stored revision. Each chat keeps its own draft (`App::drafts`, stored as

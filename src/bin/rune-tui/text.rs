@@ -157,16 +157,32 @@ pub struct LinkSpan {
     pub url: String,
 }
 
-/// Whether a bubble row is one of ours (right-aligned).
-pub fn mine_of(line: &Line) -> bool {
-    line.alignment == Some(ratatui::layout::Alignment::Right)
-}
-
 /// One drawn bubble row and the links on it.
 pub type BubbleRow = (Line<'static>, Vec<LinkSpan>);
 
 /// The stroke every message hangs off, on its sender's side.
 pub const STAVE: &str = "▎";
+
+/// Columns of a bubble's text: its width less stave and padding.
+fn bubble_text_width(max_w: usize) -> usize {
+    max_w.saturating_sub(4).max(1)
+}
+
+/// How many rows [`bubble`] gives `text`, without laying it out.
+pub fn bubble_height(text: &str, max_w: usize) -> usize {
+    let width = bubble_text_width(max_w);
+    text.split('\n')
+        .map(|para| {
+            // `wrap` breaks a line only once its characters exceed the width.
+            let columns: usize = para.chars().map(|c| c.width().unwrap_or(0)).sum();
+            if columns <= width {
+                1
+            } else {
+                wrap(para, width).len()
+            }
+        })
+        .sum()
+}
 
 /// A message: `text` wrapped to at most `max_w` columns (stave and padding
 /// included) beside a stave in the sender's colour, on the left or (ours) the
@@ -181,7 +197,7 @@ pub fn bubble(text: &str, max_w: usize, right: bool, stave: Style, body: Style) 
         .map(|(i, c)| (c, ranges.iter().position(|r| r.contains(&i))))
         .collect();
     let link_style = body.fg(theme::t().link).underlined();
-    let lines = wrap(text, max_w.saturating_sub(4).max(1));
+    let lines = wrap(text, bubble_text_width(max_w));
     let inner = lines.iter().map(|l| l.width()).max().unwrap_or(0);
     // Text starts after the padding, and on the left the margin and stave too.
     let base: u16 = if right { 1 } else { 3 };
@@ -365,5 +381,24 @@ mod tests {
         assert_eq!(wrap("a\nb", 10), vec!["a", "b"]);
         assert_eq!(wrap("hello big world", 9), vec!["hello big", "world"]);
         assert_eq!(wrap("hi wonderful", 6), vec!["hi", "wonder", "ful"]);
+    }
+
+    #[test]
+    fn bubble_heights_are_known_without_laying_them_out() {
+        for text in [
+            "",
+            "\n",
+            "one\n\nthree\n",
+            "hello world, this wraps at spaces",
+            "averyveryverylongwordwithoutanyspaces",
+            "น้ำท่วมทำนากำนัน ไปกินข้าว",
+            "日本語のテキスト と 👨‍👩‍👧 emoji",
+            "see https://example.com/a/long/path?with=query now",
+        ] {
+            for max_w in 0..50 {
+                let rows = bubble(text, max_w, false, Style::new(), Style::new()).len();
+                assert_eq!(bubble_height(text, max_w), rows, "{text:?} at {max_w}");
+            }
+        }
     }
 }

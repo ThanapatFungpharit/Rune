@@ -25,6 +25,49 @@ pub fn readers_in(state: &HashMap<String, Seen>, id: &str) -> Vec<(String, SeenB
     v
 }
 
+/// How many members have seen each message: [`readers_in`]'s count, for asking
+/// about many messages of one chat (ids are parsed once).
+pub struct ReaderCount<'a>(Vec<[Option<MessagePosition<'a>>; 2]>);
+
+/// A message id, compared as [`message_id_cmp`] does.
+#[derive(Clone, Copy)]
+struct MessagePosition<'a>(&'a str, Option<i64>);
+
+impl<'a> MessagePosition<'a> {
+    fn new(id: &'a str) -> Self {
+        MessagePosition(id, id.parse().ok())
+    }
+
+    fn covers(self, other: Self) -> bool {
+        match (self.1, other.1) {
+            (Some(a), Some(b)) => a >= b,
+            _ => message_id_cmp(self.0, other.0).is_ge(),
+        }
+    }
+}
+
+impl<'a> ReaderCount<'a> {
+    pub fn new(state: &'a HashMap<String, Seen>) -> Self {
+        ReaderCount(
+            state
+                .values()
+                .map(|seen| {
+                    [seen.receipt.as_ref(), seen.inferred.as_ref().map(|(id, _)| id)]
+                        .map(|id| id.map(|id| MessagePosition::new(id)))
+                })
+                .collect(),
+        )
+    }
+
+    pub fn of(&self, id: &str) -> usize {
+        let id = MessagePosition::new(id);
+        self.0
+            .iter()
+            .filter(|marks| marks.iter().flatten().any(|m| m.covers(id)))
+            .count()
+    }
+}
+
 /// How a failed read receipt request is handled: the server refusing that
 /// position for good (a `TalkException`, e.g. the message is gone) drops it;
 /// anything else — network, server trouble, token refresh — is retried.

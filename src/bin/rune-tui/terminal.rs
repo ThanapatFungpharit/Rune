@@ -97,7 +97,18 @@ async fn run(
                 }
                 app.pasting = false;
             },
-            Some(ev) = rx.recv() => app.on_event(ev),
+            Some(ev) = rx.recv() => {
+                app.on_event(ev);
+                // Results that came in together (names, pictures, a replayed stream)
+                // are drawn together, but never hold up a frame or a key for long.
+                let started = Instant::now();
+                while !app.quit
+                    && started.elapsed() < EVENT_BATCH
+                    && let Ok(ev) = rx.try_recv()
+                {
+                    app.on_event(ev);
+                }
+            },
             _ = tick.tick() => {} // refresh relative timestamps
             // A queued retry is due (run at the top of the loop).
             _ = async {
@@ -180,6 +191,9 @@ fn spawn_signal_watch(tx: mpsc::UnboundedSender<AppEvent>) {
     #[cfg(not(any(unix, windows)))]
     drop(tx);
 }
+
+/// How long app events that are already waiting may be handled before the next frame.
+const EVENT_BATCH: Duration = Duration::from_millis(8);
 
 /// Events read in one go, at most (a long paste takes several reads).
 const MAX_BATCH: usize = 4096;

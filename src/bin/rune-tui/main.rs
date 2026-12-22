@@ -183,7 +183,6 @@ use overlays::{albums, attach, find, modal, plugin_ui, profile, settings, shortc
 use piccache::PicCache;
 use picture::{Layer, Picture};
 use profile::{ProfileAction, ProfileData, ProfileLoaded};
-use reading::readers_in;
 use receipts::Receipts;
 use retry::{Job, RetryQueue};
 use rune::keychain::{Keychain as _, SystemKeychain};
@@ -199,8 +198,8 @@ use settings::{NotifyMode, Prefs};
 use sync::{parse_boxes, spawn_chat_list, spawn_stream};
 use terminal::{STATUS_ERROR_KEEP, STATUS_KEEP, shift_enter_key, start};
 use text::{
-    BubbleRow, LinkSpan, bubble, cell_safe, ellipsize, joins_previous, letter_start, mine_of,
-    split_spacing_marks, wrap,
+    LinkSpan, bubble, bubble_height, cell_safe, ellipsize, joins_previous, letter_start, split_spacing_marks,
+    wrap,
 };
 use tokio::sync::mpsc;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
