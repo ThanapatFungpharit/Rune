@@ -918,8 +918,8 @@ mod tests {
         term.draw(|f| a.draw(f)).unwrap();
         let (y0, _, i) = a.hit.msgs[0];
         let r = a.hit.conv;
-        // Row 0 is the sender's name (opens their profile), row 2 the text.
-        click(&mut a, r.x + 3, y0 + 2);
+        // Row 0 is the sender's name (opens their profile), row 1 the text.
+        click(&mut a, r.x + 3, y0 + 1);
         assert_eq!((a.focus, a.sel), (Focus::Messages, Some(i)));
         let r = a.hit.input;
         click(&mut a, r.x + 3, r.y + 1);

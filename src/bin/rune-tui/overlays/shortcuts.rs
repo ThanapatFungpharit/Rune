@@ -35,7 +35,7 @@ pub struct KeysFile {
 }
 
 /// `path` with the home directory written `~`.
-fn shown(path: &std::path::Path) -> String {
+pub fn shown(path: &std::path::Path) -> String {
     match rune::dirs::home() {
         Some(home) if path.starts_with(&home) && home.as_os_str().len() > 1 => {
             let rest = path.strip_prefix(&home).unwrap_or(path);
@@ -47,7 +47,7 @@ fn shown(path: &std::path::Path) -> String {
 
 /// Replace `path`'s contents in one step (a symlinked file, as dotfile
 /// managers make, is written where it points).
-fn write_whole(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+pub fn write_whole(path: &std::path::Path, text: &str) -> std::io::Result<()> {
     let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
     if let Some(dir) = target.parent() {
         std::fs::create_dir_all(dir)?;

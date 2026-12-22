@@ -188,6 +188,7 @@ updating or uninstalling:
 | `~/.local/share/rune/session.db`       | your login (tokens, Letter Sealing keys), messages, contacts, settings; encrypted, key in the system keychain (`0600`) |
 | `~/.local/share/rune/plugins/`         | plugins                                                 |
 | `~/.config/rune/keys.json`             | your keyboard shortcuts                                 |
+| `~/.config/rune/theme.json`            | your own colours, if you chose the custom theme         |
 | `~/.cache/rune/view/`                  | media you opened (pruned at start)                      |
 
 (`$XDG_DATA_HOME`, `$XDG_CONFIG_HOME` and `$XDG_CACHE_HOME` move them; the
@@ -201,7 +202,7 @@ login stays in `session.json`).
 
 On Windows the same files live in `%LOCALAPPDATA%\rune\` (session, store,
 `plugins\`, `ltsm.wasm`), `%LOCALAPPDATA%\rune\cache\view\` and
-`%APPDATA%\rune\keys.json`; downloads go to `%USERPROFILE%\Downloads\rune`.
+`%APPDATA%\rune\` (`keys.json`, `theme.json`); downloads go to `%USERPROFILE%\Downloads\rune`.
 Windows has no `0600`: the session's key is in Credential Manager, and the
 session file and the store are protected by your profile folder's permissions
 (you, SYSTEM and administrators), so keep them there.
@@ -292,8 +293,10 @@ conversation on the right, an input line at the bottom; new messages arrive
 live from the operation stream. Sealed chats work transparently (decrypt on
 receive, seal on send). Images, video previews and stickers appear as inline
 thumbnails; a viewer shows them full-size, and any media can be saved or opened.
-Text messages sit in rounded bubbles: yours on the right, everyone else's on
-the left, word-wrapped to three quarters of the pane.
+Every message hangs off a coloured stroke on its sender's side: yours on the
+right with a filled background, everyone else's on the left, word-wrapped to
+three quarters of the pane. Messages one person sends within the same minute
+share a header, and dividers mark where each day starts.
 Pinned chats live in named **pin lists**: each LINE account has its own lists (a `Default` list holds pins made before
 lists existed), one of them is active,
 and each keeps its own order. *Pin lists…* in the main menu (`Ctrl-x`) or
@@ -549,7 +552,7 @@ or off; message text; groups; muted chats never notify; a test button; a 1:1 cha
 is titled with the sender, a group with the group and `Sender: text` / `Sender sent a photo`,
 with the sender's profile picture as the icon under `notify-send`; a Windows toast through `powershell.exe` on Windows), then LINE's own notification
 switches (they apply to your phone too); *Chats* (read receipts, automatic pictures, inline picture size,
-colour theme: automatic, dark or light, pin lists); *Shortcuts* (every screen's keys, each
+colour theme: automatic, dark, light or custom, pin lists; see below); *Shortcuts* (every screen's keys, each
 changeable; see above); *Account* (display name, status message,
 your profile page); *Plugins* (every installed plugin and its state, and installing from Git;
 `Enter` opens a plugin's page, `Esc` comes back); *Storage* (database path,
@@ -557,6 +560,28 @@ counts, stream position, clear local data). Clearing deletes the stored chats
 and messages from the database file itself (SQLite `secure_delete` plus a
 log checkpoint) and empties `~/.cache/rune/view/`; what you saved to
 Downloads stays.
+
+**Your own colours**: set *Settings › Chats › Colour theme* to *Custom*. The
+first time, rune writes `~/.config/rune/theme.json` with the colours of the
+automatic theme; edit it, then choose *Read theme.json again* (it is also read
+at start). rune never writes over the file, and Settings lists what in it could
+not be used. A role you leave out comes from `base` (`dark`, `light` or `auto`):
+
+```json
+{
+  "base": "dark",
+  "accent": "#ff79c6",
+  "accent_soft": "#44304a",
+  "link": "light blue",
+  "text": "reset"
+}
+```
+
+The roles are `text`, `muted`, `border`, `accent`, `on_accent`, `accent_soft`,
+`surface`, `surface_hi`, `link`, `warn`, `warn_fill`, `on_warn`, `danger`,
+`on_danger`, `draft`, and the lists `senders` (6 colours) and `tiles` (8). A
+colour is `#rrggbb`, a terminal colour's name or number (0–255), or `reset` (the
+terminal's own). The page background is always the terminal's.
 
 Opening a chat marks it as read (others see the read receipt) unless you
 pass `--no-read-receipts` or turn read receipts off (`Ctrl-r` anywhere, or in

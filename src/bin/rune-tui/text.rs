@@ -165,10 +165,15 @@ pub fn mine_of(line: &Line) -> bool {
 /// One drawn bubble row and the links on it.
 pub type BubbleRow = (Line<'static>, Vec<LinkSpan>);
 
-/// A message bubble: `text` wrapped to at most `max_w` columns (borders
-/// included) inside a rounded box, with a one-column margin on the outer side.
-/// Web links are underlined and reported per row so clicks can open them.
-pub fn bubble(text: &str, max_w: usize, right: bool, border: Style, body: Style) -> Vec<BubbleRow> {
+/// The stroke every message hangs off, on its sender's side.
+pub const STAVE: &str = "▎";
+
+/// A message: `text` wrapped to at most `max_w` columns (stave and padding
+/// included) beside a stave in the sender's colour, on the left or (ours) the
+/// right, with a one-column margin outside it. `body`'s background fills the
+/// text's block. Web links are underlined and reported per row so clicks can
+/// open them.
+pub fn bubble(text: &str, max_w: usize, right: bool, stave: Style, body: Style) -> Vec<BubbleRow> {
     // Which link (if any) each character of `text` belongs to.
     let ranges = links::find_links(text);
     let flags: Vec<(char, Option<usize>)> = text
@@ -178,19 +183,9 @@ pub fn bubble(text: &str, max_w: usize, right: bool, border: Style, body: Style)
     let link_style = body.fg(theme::t().link).underlined();
     let lines = wrap(text, max_w.saturating_sub(4).max(1));
     let inner = lines.iter().map(|l| l.width()).max().unwrap_or(0);
-    let edge = |l: &str, r: &str| Span::styled(format!("{l}{}{r}", "─".repeat(inner + 2)), border);
-    let place = |mut spans: Vec<Span<'static>>| {
-        if right {
-            spans.push(Span::raw(" "));
-            Line::from(spans).right_aligned()
-        } else {
-            spans.insert(0, Span::raw(" "));
-            Line::from(spans)
-        }
-    };
-    // Content starts after the margin (left bubbles) and "│ ".
-    let base: u16 = if right { 2 } else { 3 };
-    let mut out = vec![(place(vec![edge("╭", "╮")]), Vec::new())];
+    // Text starts after the padding, and on the left the margin and stave too.
+    let base: u16 = if right { 1 } else { 3 };
+    let mut out = Vec::with_capacity(lines.len());
     let mut p = 0;
     for l in lines {
         // Walk the original text alongside the wrapped line (wrapping only
@@ -207,7 +202,13 @@ pub fn bubble(text: &str, max_w: usize, right: bool, border: Style, body: Style)
                 _ => runs.push((c.to_string(), link)),
             }
         }
-        let mut spans = vec![Span::styled("│", border), Span::styled(" ", body)];
+        let mut spans = Vec::new();
+        if !right {
+            // The stave is a quarter column: the fill shows beside it.
+            let stave = body.bg.map_or(stave, |bg| stave.bg(bg));
+            spans.extend([Span::raw(" "), Span::styled(STAVE, stave)]);
+        }
+        spans.push(Span::styled(" ", body));
         let mut found = Vec::new();
         let mut col = base;
         for (run, link) in runs {
@@ -226,10 +227,14 @@ pub fn bubble(text: &str, max_w: usize, right: bool, border: Style, body: Style)
             col += w;
         }
         spans.push(Span::styled(format!("{} ", " ".repeat(inner - l.width())), body));
-        spans.push(Span::styled("│", border));
-        out.push((place(spans), found));
+        let line = if right {
+            spans.extend([Span::styled(STAVE, stave), Span::raw(" ")]);
+            Line::from(spans).right_aligned()
+        } else {
+            Line::from(spans)
+        };
+        out.push((line, found));
     }
-    out.push((place(vec![edge("╰", "╯")]), Vec::new()));
     out
 }
 
@@ -327,33 +332,30 @@ mod tests {
     fn bubbles_wrap_and_align() {
         let b = bubble("hello world", 11, false, Style::new(), Style::new());
         let text: Vec<String> = b.iter().map(|(l, _)| l.to_string()).collect();
-        assert_eq!(text, [" ╭───────╮", " │ hello │", " │ world │", " ╰───────╯"]);
+        assert_eq!(text, [" ▎ hello ", " ▎ world "]);
         let b = bubble("日本", 20, true, Style::new(), Style::new());
-        assert_eq!(b[1].0.to_string(), "│ 日本 │ ");
-        assert_eq!(b[1].0.alignment, Some(ratatui::layout::Alignment::Right));
+        assert_eq!(b[0].0.to_string(), " 日本 ▎ ");
+        assert_eq!(b[0].0.alignment, Some(ratatui::layout::Alignment::Right));
     }
 
     #[test]
     fn bubbles_mark_links() {
         let b = bubble("go https://a.bc/xyz now", 14, false, Style::new(), Style::new());
         let text: Vec<String> = b.iter().map(|(l, _)| l.to_string()).collect();
-        assert_eq!(
-            &text[1..4],
-            [" │ go         │", " │ https://a. │", " │ bc/xyz now │"]
-        );
+        assert_eq!(text, [" ▎ go         ", " ▎ https://a. ", " ▎ bc/xyz now "]);
         // The link wraps across rows; every piece opens the whole URL, and
         // "now" after it on the same row is not part of it.
         let url = "https://a.bc/xyz".to_owned();
-        assert!(b[1].1.is_empty());
+        assert!(b[0].1.is_empty());
         assert_eq!(
-            b[2].1,
+            b[1].1,
             [LinkSpan {
                 off: 3,
                 w: 10,
                 url: url.clone()
             }]
         );
-        assert_eq!(b[3].1, [LinkSpan { off: 3, w: 6, url }]);
+        assert_eq!(b[2].1, [LinkSpan { off: 3, w: 6, url }]);
     }
 
     #[test]

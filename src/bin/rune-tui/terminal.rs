@@ -247,8 +247,9 @@ pub async fn start() -> Result<(), Box<dyn std::error::Error>> {
     }
     let session_path = cli::session_path(opts.session.as_deref(), cli::data_home());
     let path = session_path.to_string_lossy().into_owned();
-    // What start-up did to protect the files holding secrets, for the status line.
-    let mut secret_notes = Vec::new();
+    // What start-up did to protect the files holding secrets (and what it could
+    // not use of the user's theme), for the status line.
+    let mut start_notes = Vec::new();
     // The local store, next to the session unless told otherwise: the
     // messages and the login, encrypted with a key in the system keychain.
     let (store, store_protection) = if opts.no_store {
@@ -264,7 +265,7 @@ pub async fn start() -> Result<(), Box<dyn std::error::Error>> {
         {
             return Err(e.clone().into());
         }
-        secret_notes.extend(make_secret_files_private(&[
+        start_notes.extend(make_secret_files_private(&[
             session_path.clone(),
             db.clone(),
             sqlite_companion(&db, "-wal"),
@@ -446,6 +447,9 @@ pub async fn start() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(file) = shortcuts::default_file() {
         app.use_keys_file(file);
     }
+    if let Some(file) = theme::default_file() {
+        start_notes.extend(app.use_theme_file(file));
+    }
     app.cell_mode = opts.cells;
     app.picker = picker;
     app.status = if app.chats.is_empty() {
@@ -454,15 +458,15 @@ pub async fn start() -> Result<(), Box<dyn std::error::Error>> {
         format!("{} chats · syncing…", app.chats.len())
     };
     let (protection, encrypted_now, kept, kept_at) = notice;
-    secret_notes.extend(protection_notice(
+    start_notes.extend(protection_notice(
         &protection,
         encrypted_now,
         kept,
         &kept_at,
         &app.store,
     ));
-    if !secret_notes.is_empty() {
-        app.status = secret_notes.join(" · ");
+    if !start_notes.is_empty() {
+        app.status = start_notes.join(" · ");
     }
     let result = run(terminal, app, rx).await;
     disable_terminal_modes(keyboard_enhancement, mouse);

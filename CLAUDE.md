@@ -234,7 +234,7 @@ overlay live in that overlay's module. A new method goes in the module of its ar
 `overlays/` the screens drawn over the chat (`modal`, `attach`, `stickers`,
 `settings`, `profile`, `albums`, `plugin_ui`); `input`, `keymap`, `links` sit
 beside `main.rs`, as do `cli`, `clipboard` (`c` copies a text message: `wl-copy`/`xclip`/`xsel`/`pbcopy`,
-else OSC 52; under `cfg(test)` into `clipboard::COPIED`), `notice`, `receipts`, `retry` and `theme` (every colour by role — `theme::t().accent`, `theme::muted()` — dark and light palettes, Auto from `COLORFGBG`, xterm-256 fallback without `COLORTERM=truecolor`; never hard-code a `Color` in drawing code). Child modules `use crate::*` and `main.rs` re-imports each by
+else OSC 52; under `cfg(test)` into `clipboard::COPIED`), `notice`, `receipts`, `retry` and `theme` (every colour by role — `theme::t().accent`, `theme::muted()` — dark and light palettes, Auto from `COLORFGBG`, xterm-256 fallback without `COLORTERM=truecolor`; `ThemeMode::Custom` is the user's `theme.json` in the config dir, roles over a base palette, written once by `App::read_theme_file` and never over — a new role goes in `theme::ROLES` and the README; never hard-code a `Color` in drawing code; messages are `text::bubble`: a `STAVE` in the sender's colour, ours filled with `accent_soft`; `draw::shares_header` drops the header within a sender's minute, so header clicks (`hit.heads`) exist only where one is drawn). Child modules `use crate::*` and `main.rs` re-imports each by
 its short name, so `picture::…`, `modal::…` paths work everywhere. Single `App` state
 driven by a `tokio::select!` over crossterm events and an `mpsc` of `AppEvent`s;
 all network work runs in spawned tasks that post results back. A failed load posts

@@ -22,7 +22,7 @@ Where your data lives
 ---------------------
   %LOCALAPPDATA%\rune         login session, messages, ltsm.wasm, plugins
   %LOCALAPPDATA%\rune\cache   pictures and media opened
-  %APPDATA%\rune              configuration (e.g. keys.json)
+  %APPDATA%\rune              configuration (e.g. keys.json, theme.json)
 
 Installing, updating and uninstalling never touch these folders; delete them
 yourself to remove everything.

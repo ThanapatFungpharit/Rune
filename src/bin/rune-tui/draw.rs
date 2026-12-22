@@ -13,6 +13,54 @@ pub fn hhmm(ms: i64) -> String {
     }
 }
 
+/// The time of day of a message (the day dividers say which day).
+fn clock(ms: i64) -> String {
+    use chrono::TimeZone;
+    chrono::Local
+        .timestamp_millis_opt(ms)
+        .single()
+        .map_or_else(String::new, |t| t.format("%H:%M").to_string())
+}
+
+/// The local day `ms` falls on; `None` for a message without a time.
+fn local_day(ms: i64) -> Option<chrono::NaiveDate> {
+    use chrono::TimeZone;
+    (ms > 0)
+        .then(|| chrono::Local.timestamp_millis_opt(ms).single())
+        .flatten()
+        .map(|t| t.date_naive())
+}
+
+/// A day divider's text: "Today", "Yesterday", else the date (with its year
+/// when that is not this one).
+fn day_label(day: chrono::NaiveDate, today: chrono::NaiveDate) -> String {
+    use chrono::Datelike;
+    match (today - day).num_days() {
+        0 => "Today".into(),
+        1 => "Yesterday".into(),
+        _ if day.year() == today.year() => day.format("%A %-d %B").to_string(),
+        _ => day.format("%A %-d %B %Y").to_string(),
+    }
+}
+
+/// Whether `m` goes under the header of `prev`, the message before it: the same
+/// sender within the same minute, so the header would only repeat itself.
+fn shares_header(prev: &UiMsg, m: &UiMsg) -> bool {
+    prev.from == m.from && prev.time.div_euclid(60_000) == m.time.div_euclid(60_000)
+}
+
+/// `label` in the middle of a line across `width` columns.
+fn rule(label: &str, width: usize, style: Style) -> Line<'static> {
+    let room = width.saturating_sub(label.width() + 4);
+    let line = |n: usize| Span::styled("─".repeat(n), Style::new().fg(theme::t().border));
+    Line::from(vec![
+        Span::raw(" "),
+        line(room / 2),
+        Span::styled(format!(" {label} "), style),
+        line(room - room / 2),
+    ])
+}
+
 /// Rows per chat-list entry: name, preview, spacer.
 pub const CHAT_ROW_H: u16 = 3;
 
@@ -351,7 +399,10 @@ impl App {
         (!self.read_receipts()).then(|| {
             Line::styled(
                 " ◌ receipts off ",
-                Style::new().fg(theme::t().on_warn).bg(theme::warn_fill()).bold(),
+                Style::new()
+                    .fg(theme::t().on_warn)
+                    .bg(theme::t().warn_fill)
+                    .bold(),
             )
             .right_aligned()
         })
@@ -730,6 +781,7 @@ impl App {
             }
             None => " rune ".into(),
         };
+        let title_w = title.width() as u16;
         let block = self.block(title, self.focus == Focus::Messages);
         let inner = block.inner(area);
         f.render_widget(block, area);
@@ -837,28 +889,63 @@ impl App {
         let selecting = self.focus == Focus::Messages && self.viewer.is_none();
         let unread_index = self.unread_index(&chat, msgs);
         let mut unread_row = None;
+        let today = chrono::Local::now().date_naive();
+        let mut day = None;
+        // Day dividers: row and label.
+        let mut days: Vec<(usize, String)> = Vec::new();
+        // What the last header said about who read its message.
+        let mut last_read = String::new();
         for (i, m) in msgs.iter().enumerate() {
+            let new_day = local_day(m.time).filter(|d| day != Some(*d));
+            if let Some(d) = new_day {
+                day = Some(d);
+                let label = day_label(d, today);
+                days.push((rows.len(), label.clone()));
+                rows.push(Row::Text(
+                    Line::from(Span::styled(label, theme::muted())).centered(),
+                ));
+                rows.push(Row::Text(Line::raw("")));
+            }
             if unread_index == Some(i) {
                 unread_row = Some(rows.len());
-                rows.push(Row::Text(
-                    Line::from(Span::styled(
-                        "── Unread Messages ──",
-                        Style::new().fg(theme::t().warn).bold(),
-                    ))
-                    .centered(),
-                ));
+                rows.push(Row::Text(rule(
+                    "Unread Messages",
+                    width,
+                    Style::new().fg(theme::t().warn).bold(),
+                )));
             }
             let start = rows.len();
             let mine = m.from == self.me;
             let selected = selecting && self.sel == Some(i);
             let place = |l: Line<'static>| if mine { l.right_aligned() } else { l };
+            let read = if mine && !m.id.is_empty() && !m.unsent {
+                match (readers_in(&read_state, &m.id).len(), group_chat) {
+                    (0, _) => String::new(),
+                    (_, false) => "  ✓ Read".into(),
+                    (n, true) => format!("  ✓ Read by {n}"),
+                }
+            } else {
+                String::new()
+            };
+            // Pictures keep their header: it says whose they are and when.
+            let headed = new_day.is_some()
+                || unread_index == Some(i)
+                || m.is_visual()
+                || read != last_read
+                || i.checked_sub(1).is_none_or(|p| !shares_header(&msgs[p], m));
+            last_read.clone_from(&read);
+            // The selected message's marker stands in the margin, so nothing moves.
+            let marker = |glyph: &'static str| {
+                if selected {
+                    Span::styled(glyph, Style::new().fg(theme::t().accent).bold())
+                } else {
+                    Span::raw(" ")
+                }
+            };
             let mut head = Vec::new();
-            if selected {
-                head.push(Span::styled("▶ ", Style::new().fg(theme::t().accent).bold()));
-            }
             // Same one-column margin as the bubbles and thumbnails.
-            if !mine {
-                head.push(Span::raw(" "));
+            if !mine && headed {
+                head.push(marker("▶"));
                 placed.push((rows.len(), MediaKey::Avatar(m.from.clone())));
                 // Others get their picture before the name, as in LINE.
                 if self.avatar_ready(&m.from) {
@@ -867,31 +954,25 @@ impl App {
                     head.push(Span::raw("   "));
                 }
             }
-            head.push(Span::styled(
-                self.name(&m.from),
-                Style::new()
-                    .fg(if mine {
-                        theme::t().accent
-                    } else {
-                        sender_color(&m.from)
-                    })
-                    .bold(),
-            ));
-            head.push(Span::styled(format!("  {}", hhmm(m.time)), theme::muted()));
-            if mine && !m.id.is_empty() && !m.unsent {
-                let n = readers_in(&read_state, &m.id).len();
-                let read = match (n, group_chat) {
-                    (0, _) => String::new(),
-                    (_, false) => "  ✓ Read".into(),
-                    (n, true) => format!("  ✓ Read by {n}"),
-                };
+            if headed {
+                head.push(Span::styled(
+                    self.name(&m.from),
+                    Style::new()
+                        .fg(if mine {
+                            theme::t().accent
+                        } else {
+                            sender_color(&m.from)
+                        })
+                        .bold(),
+                ));
+                head.push(Span::styled(format!("  {}", clock(m.time)), theme::muted()));
                 head.push(Span::styled(read, Style::new().fg(theme::t().accent)));
+                if mine {
+                    head.push(marker("◀"));
+                }
+                heads.push((rows.len(), m.from.clone()));
+                rows.push(Row::Text(place(Line::from(head))));
             }
-            if mine {
-                head.push(Span::raw(" "));
-            }
-            heads.push((rows.len(), m.from.clone()));
-            rows.push(Row::Text(place(Line::from(head))));
             let quote_w = layout::bubble_width(width).saturating_sub(4);
             let quote = match &m.reply_to {
                 Some(id) => Some(format!(
@@ -901,32 +982,37 @@ impl App {
                 None if m.forwarded => Some("↪ Forwarded".to_owned()),
                 None => None,
             };
-            if let Some(q) = quote {
-                let q = Span::styled(q, theme::muted().italic());
-                let line = if mine {
-                    Line::from(vec![q, Span::raw(" ")])
-                } else {
-                    Line::from(vec![Span::raw(" "), q])
-                };
-                rows.push(Row::Text(place(line)));
-            }
-            let mut body_style = if m.unsent {
-                theme::muted().italic()
-            } else {
-                Style::new()
-            };
-            let mut border = Style::new().fg(if mine {
+            let mut stave = Style::new().fg(if mine {
                 theme::t().accent
             } else {
                 sender_color(&m.from)
             });
             if m.unsent {
-                border = theme::muted();
+                stave = theme::muted();
             }
             if selected {
-                body_style = body_style.bg(theme::t().surface_hi);
-                border = Style::new().fg(theme::t().text).bold();
+                stave = Style::new().fg(theme::t().text);
             }
+            if let Some(q) = quote {
+                // On the message's stave, above its text.
+                let q = Span::styled(q, theme::muted().italic());
+                let stave = Span::styled(text::STAVE, stave);
+                let line = if mine {
+                    Line::from(vec![q, Span::raw(" "), stave, Span::raw(" ")])
+                } else {
+                    Line::from(vec![Span::raw(" "), stave, Span::raw(" "), q])
+                };
+                rows.push(Row::Text(place(line)));
+            }
+            // Text on a fill brings its own colour: the terminal's may not suit it.
+            let body_style = match (m.unsent, selected) {
+                (true, false) => theme::muted().italic(),
+                (true, true) => theme::muted().italic().bg(theme::t().surface_hi),
+                (false, true) => Style::new().fg(theme::t().text).bg(theme::t().surface_hi),
+                (false, false) if mine => Style::new().fg(theme::t().text).bg(theme::t().accent_soft),
+                (false, false) => Style::new(),
+            };
+            let first_row = rows.len();
             let bubble_w = layout::bubble_width(width);
             let mut thumb = None;
             if m.is_visual() && (self.prefs.auto_pictures || self.thumbs.contains_key(&m.id)) {
@@ -965,7 +1051,7 @@ impl App {
                         if selected {
                             text.push_str("   ⏎ play");
                         }
-                        push_bubble(&mut rows, bubble(&text, bubble_w, mine, border, body_style));
+                        push_bubble(&mut rows, bubble(&text, bubble_w, mine, stave, body_style));
                     }
                     if m.raw.as_ref().is_some_and(Message::is_animated_sticker) {
                         let hint = if selected {
@@ -984,7 +1070,7 @@ impl App {
                     for code in self.qr.get(&m.id).into_iter().flatten() {
                         push_bubble(
                             &mut rows,
-                            bubble(&format!("▣ QR  {code}"), bubble_w, mine, border, body_style),
+                            bubble(&format!("▣ QR  {code}"), bubble_w, mine, stave, body_style),
                         );
                     }
                 }
@@ -1003,7 +1089,7 @@ impl App {
                     if selected && m.media_kind().is_none() && !links::find_links(&text).is_empty() {
                         text.push_str("   ⏎/u open link");
                     }
-                    push_bubble(&mut rows, bubble(&text, bubble_w, mine, border, body_style));
+                    push_bubble(&mut rows, bubble(&text, bubble_w, mine, stave, body_style));
                 }
             }
             if !m.reactions.is_empty() && !m.unsent {
@@ -1011,6 +1097,20 @@ impl App {
                     id: m.id.clone(),
                     line: place(self.reaction_line(&m.reactions, mine)),
                 });
+            }
+            // Without a header the marker stands beside the text.
+            if selected
+                && !headed
+                && let Some(Row::Text(l)) = rows.get_mut(first_row)
+            {
+                let (at, glyph) = if mine {
+                    (l.spans.len().saturating_sub(1), "◀")
+                } else {
+                    (0, "▶")
+                };
+                if let Some(margin) = l.spans.get_mut(at) {
+                    *margin = marker(glyph);
+                }
             }
             spans.push((start, rows.len()));
             rows.push(Row::Text(Line::raw("")));
@@ -1056,13 +1156,30 @@ impl App {
             } else {
                 "PgDn"
             };
-            let label = Line::styled(format!(" ↓ newer messages below · {key} "), Style::new().yellow())
-                .right_aligned();
+            let label = Line::styled(
+                format!(" ↓ newer messages below · {key} "),
+                Style::new().fg(theme::t().warn),
+            )
+            .right_aligned();
             let row = Rect::new(area.x + 2, area.y + area.height - 1, area.width - 4, 1);
             f.render_widget(Paragraph::new(label), row);
         }
         let start = total.saturating_sub(height + self.scroll);
         self.at_top = start == 0 && !msgs.is_empty();
+        // The day at the top of the window, while its divider is scrolled past.
+        if let Some((_, label)) = days
+            .iter()
+            .rev()
+            .find(|(r, _)| *r <= start)
+            .filter(|(r, _)| *r < start)
+        {
+            let label = format!(" {label} ");
+            let w = label.width() as u16;
+            if title_w + w + 4 <= area.width {
+                let at = Rect::new(area.right() - 2 - w, area.y, w, 1);
+                f.render_widget(Paragraph::new(label).style(theme::muted()), at);
+            }
+        }
         for (r, key) in &placed {
             self.media.nearer(key, rows_away(*r, start, height));
         }
@@ -1159,7 +1276,7 @@ impl App {
         }
         let mut spans = Vec::new();
         if !mine_msg {
-            spans.push(Span::raw("  "));
+            spans.push(Span::raw("   "));
         }
         for (emoji, n, me) in counts {
             let style = if me {
@@ -1329,6 +1446,43 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn day_labels_name_near_days_and_date_the_rest() {
+        let d = |y, m, d| chrono::NaiveDate::from_ymd_opt(y, m, d).unwrap();
+        let today = d(2026, 3, 2);
+        assert_eq!(day_label(today, today), "Today");
+        assert_eq!(day_label(d(2026, 3, 1), today), "Yesterday");
+        assert_eq!(day_label(d(2026, 2, 27), today), "Friday 27 February");
+        assert_eq!(day_label(d(2025, 12, 31), today), "Wednesday 31 December 2025");
+    }
+
+    #[test]
+    fn a_burst_shares_one_header_and_days_are_divided() {
+        let mut a = app();
+        a.names.insert("Ub".into(), "Bob".into());
+        a.open = Some("Ua".into());
+        a.focus = Focus::Messages;
+        a.sel = Some(1);
+        let minute = 60_000;
+        let base = 1_600_000_000_000 / minute * minute;
+        let times = [base, base + 5_000, base + minute, base + 3 * 24 * 60 * minute];
+        let msgs: Vec<UiMsg> = (0..4)
+            .map(|j| UiMsg {
+                id: format!("{}", j + 1),
+                from: "Ub".into(),
+                time: times[j],
+                ..a.messages["Ua"][0].clone()
+            })
+            .collect();
+        a.messages.insert("Ua".into(), msgs);
+        let s = screen(&mut a);
+        // The second message is in the first one's minute; each other has a header.
+        assert_eq!(s.matches("│ Bob  ").count(), 3, "{s}");
+        assert_eq!(s.matches(" 2020 ").count(), 2, "two days: {s}");
+        // Selected without a header, it is still marked.
+        assert!(s.contains("▶▎ m0"), "{s}");
     }
 
     fn draw_at(a: &mut App, w: u16, h: u16) -> String {
