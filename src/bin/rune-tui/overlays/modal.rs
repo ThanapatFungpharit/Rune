@@ -134,6 +134,16 @@ pub enum Action {
     Accounts,
     SwitchAccount(std::path::PathBuf),
     AddAccount,
+    /// Replace this account's login by a new QR login (asked first).
+    ConfirmRelogin,
+    Relogin,
+    /// What was not sent (see `outbox`), and what to do with one of those.
+    Unsent,
+    UnsentItem(u64),
+    SendAgain(u64),
+    EditUnsent(u64),
+    ConfirmDiscard(u64),
+    Discard(u64),
     ConfirmDeleteAccount(std::path::PathBuf),
     DeleteAccount(std::path::PathBuf),
     Help,
@@ -186,6 +196,8 @@ impl Action {
             Action::DeletePinList(_) => "Delete",
             Action::DeleteAccount(_) => "Delete",
             Action::ClearCache => "Clear",
+            Action::Relogin => "Log in",
+            Action::Discard(_) => "Discard",
             Action::ResetShortcuts => "Reset",
             Action::OpenAnyway(_) => "Open",
             Action::SetCover(_) => "Replace cover",
@@ -410,7 +422,13 @@ impl App {
             ));
         }
         let receipts = if self.read_receipts() { "On" } else { "Off" };
+        let mut login = Vec::new();
+        if self.login_expired {
+            login.push(("🔑 Log in again…".to_owned(), Action::ConfirmRelogin));
+        }
+        login.extend(self.unsent_item());
         let groups = vec![
+            login,
             chat,
             vec![
                 (
@@ -470,7 +488,10 @@ impl App {
         };
         let current = self.session_path.as_deref();
         let mut switch = Vec::new();
-        let mut manage = vec![("➕ Add account…".to_owned(), Action::AddAccount)];
+        let mut manage = vec![
+            ("🔑 Log in again…".to_owned(), Action::ConfirmRelogin),
+            ("➕ Add account…".to_owned(), Action::AddAccount),
+        ];
         for account in accounts {
             let active = current.is_some_and(|path| same_path(path, &account.session));
             switch.push((
@@ -1026,6 +1047,38 @@ impl App {
                 self.add_account = true;
                 self.quit = true;
             }
+            Action::ConfirmRelogin => {
+                self.ask_login = false;
+                let why = if self.login_expired {
+                    "LINE ended this login, so nothing can be sent or received. "
+                } else {
+                    ""
+                };
+                let failed = match self.login_failure.take() {
+                    Some(e) => format!("The last try failed: {e}. "),
+                    None => String::new(),
+                };
+                self.confirm(
+                    format!(
+                        "{why}{failed}Log in again by scanning a QR code with the LINE app on your phone? \
+                         Your chats, drafts and settings stay."
+                    ),
+                    Action::Relogin,
+                );
+            }
+            Action::Relogin => {
+                self.relogin = true;
+                self.quit = true;
+            }
+            Action::Unsent => self.unsent_menu(),
+            Action::UnsentItem(id) => self.unsent_item_menu(id),
+            Action::SendAgain(id) => self.send_again(id),
+            Action::EditUnsent(id) => self.edit_unsent(id),
+            Action::ConfirmDiscard(id) => self.confirm(
+                "Discard this? It is not sent and cannot be brought back.",
+                Action::Discard(id),
+            ),
+            Action::Discard(id) => self.discard_unsent(id),
             Action::ConfirmDeleteAccount(path) => {
                 let Some(root) = self.accounts_dir.as_deref() else {
                     self.status = "account management requires the rune data directory".into();
@@ -1109,7 +1162,11 @@ impl App {
                 Action::SetCover(path),
             ),
             Action::SetCover(path) => {
-                self.status = "uploading the new cover…".into();
+                self.status = attach::uploading(attach::COVER);
+                let ptx = tx.clone();
+                let progress = attach::per_percent(move |sent, total| {
+                    let _ = ptx.send(AppEvent::CoverProgress(sent, total));
+                });
                 tokio::spawn(async move {
                     let res = async {
                         let data = tokio::fs::read(&path)
@@ -1121,7 +1178,7 @@ impl App {
                             .unwrap_or("cover.jpg")
                             .to_owned();
                         client
-                            .set_profile_cover(&data, &name)
+                            .set_profile_cover_with_progress(&data, &name, progress)
                             .await
                             .map(drop)
                             .map_err(|e| e.to_string())
@@ -2091,7 +2148,11 @@ impl App {
                 let text_w = popup(area, 58, 1).width.saturating_sub(4) as usize;
                 let lines = wrap(&c.text, text_w);
                 let r = popup(area, 58, lines.len() as u16 + 4);
-                let inner = self.modal_frame(f, r, " Are you sure? ", &hint);
+                let title = match c.action {
+                    Action::Relogin => " Log in again? ",
+                    _ => " Are you sure? ",
+                };
+                let inner = self.modal_frame(f, r, title, &hint);
                 // Keep the buttons visible even when the text has to be cut.
                 let room = (inner.height as usize).saturating_sub(2);
                 let shown = lines.len().min(room);

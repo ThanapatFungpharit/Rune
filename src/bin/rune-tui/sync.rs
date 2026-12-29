@@ -71,6 +71,9 @@ pub fn spawn_chat_list(client: Client, tx: mpsc::UnboundedSender<AppEvent>) {
         let boxes = match client.message_boxes(100).await {
             Ok(v) => v,
             Err(e) => {
+                if e.needs_login() {
+                    let _ = tx.send(AppEvent::LoginExpired(e.to_string()));
+                }
                 return drop(tx.send(AppEvent::Failed(Job::ChatList, format!("chat list failed: {e}"))));
             }
         };
@@ -116,9 +119,11 @@ pub fn spawn_stream(client: Client, tx: mpsc::UnboundedSender<AppEvent>, from: O
                     AppEvent::Control(name, data)
                 }
                 Err(e) => {
-                    // Signed out or too old a client: trying again cannot help.
-                    let permanent = matches!(e, rune::Error::LoginRequired)
-                        || e.api().is_some_and(|a| a.is_must_upgrade());
+                    if e.needs_login() {
+                        let _ = tx.send(AppEvent::LoginExpired(e.to_string()));
+                    }
+                    // Too old a client: trying again cannot help.
+                    let permanent = e.api().is_some_and(|a| a.is_must_upgrade());
                     let msg = format!("event stream stopped: {e}");
                     let _ = tx.send(if permanent {
                         AppEvent::Status(msg)

@@ -7,7 +7,45 @@ use crate::*;
 /// A new login by QR code; the caller keeps it ([`LoginHome::save`]).
 pub async fn login() -> Result<Session, Box<dyn std::error::Error>> {
     println!("No saved login; logging in by QR code.");
-    let client = Client::new(Config::default())?;
+    qr_login(rune::Tokens::default()).await
+}
+
+/// A new QR login to take the place of `old`, which LINE no longer accepts
+/// (the caller keeps it). `owner` is the account it must be for: another
+/// account's login would wipe this one's messages from the store.
+pub async fn relogin(old: Session, owner: Option<String>) -> Result<Session, Box<dyn std::error::Error>> {
+    println!("Logging in again by QR code (Ctrl-C to cancel; your saved data stays).");
+    // Nothing of the old login but the device certificate, which saves the PIN.
+    let new = qr_login(rune::Tokens {
+        certificate: old.tokens.certificate.clone(),
+        ..Default::default()
+    })
+    .await?;
+    Ok(replace_login(old, owner, new)?)
+}
+
+/// `new` in place of `old`, for the same account only. Letter Sealing keys
+/// that only `old` has are kept: older messages may still need them.
+fn replace_login(old: Session, owner: Option<String>, mut new: Session) -> Result<Session, String> {
+    let owner = old.tokens.mid.or(owner);
+    if owner.is_some() && owner != new.tokens.mid {
+        return Err("the QR code was scanned by a different LINE account; \
+                    use Accounts › Add account for that one"
+            .into());
+    }
+    for key in old.e2ee_keys {
+        if !new.e2ee_keys.iter().any(|k| k.key_id == key.key_id) {
+            new.e2ee_keys.push(key);
+        }
+    }
+    if new.tokens.certificate.is_none() {
+        new.tokens.certificate = old.tokens.certificate;
+    }
+    Ok(new)
+}
+
+async fn qr_login(tokens: rune::Tokens) -> Result<Session, Box<dyn std::error::Error>> {
+    let client = Client::with_tokens(Config::default(), tokens)?;
     let res = client
         .qr_login(QrLoginOptions::default(), |ev| match ev {
             QrLoginEvent::QrUrl(url) => {
@@ -301,6 +339,8 @@ pub enum RunExit {
     Quit,
     Switch(PathBuf),
     AddAccount,
+    /// Log in again by QR code, for the account at this session path.
+    Relogin(PathBuf),
 }
 
 pub fn move_account_data(
@@ -397,7 +437,14 @@ pub async fn migrate_legacy_account(
         return Ok(None);
     };
     let client = session.into_client(Config::default())?;
-    let profile = client.profile().await?;
+    let profile = match client.profile().await {
+        // Used where it is until the user has logged in again.
+        Err(e) if e.needs_login() => {
+            tracing::warn!("the login is not moved into an account directory yet: {e}");
+            return Ok(None);
+        }
+        profile => profile?,
+    };
     let directory = cli::account_directory(accounts, &profile.display_name, &profile.mid);
     let account_session = directory.join("session.json");
     if !account_session.exists() && !account_session.with_extension("db").exists() {
@@ -411,17 +458,24 @@ pub fn restart_with_session(
     opts: &cli::Options,
     session: &std::path::Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    restart_process(opts, Some(session), false)
+    restart_process(opts, Some(session), None)
 }
 
 pub fn restart_for_add(opts: &cli::Options) -> Result<(), Box<dyn std::error::Error>> {
-    restart_process(opts, None, true)
+    restart_process(opts, None, Some("--internal-add-account"))
+}
+
+pub fn restart_for_relogin(
+    opts: &cli::Options,
+    session: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    restart_process(opts, Some(session), Some("--internal-relogin"))
 }
 
 fn restart_process(
     opts: &cli::Options,
     session: Option<&std::path::Path>,
-    add_account: bool,
+    task: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use std::ffi::OsString;
 
@@ -459,8 +513,8 @@ fn restart_process(
     if opts.default_keys {
         args.push("--default-keys".into());
     }
-    if add_account {
-        args.push("--internal-add-account".into());
+    if let Some(task) = task {
+        args.push(task.into());
     }
     if let Some(session) = session {
         args.push(session.as_os_str().to_owned());
@@ -613,6 +667,34 @@ mod tests {
         session.tokens.mid = Some("u0123".into());
         session.tokens.access_token = Some("not-a-real-token".into());
         session
+    }
+
+    #[test]
+    fn a_new_login_replaces_only_the_same_accounts_and_keeps_older_keys() {
+        let key = |key_id, exported: &str| rune::E2eeKey {
+            key_id,
+            exported: exported.into(),
+        };
+        let mut old = some_login();
+        old.tokens.certificate = Some("cert".into());
+        old.e2ee_keys = vec![key(1, "old"), key(2, "old")];
+        let mut new = some_login();
+        new.tokens.access_token = Some("new".into());
+        new.e2ee_keys = vec![key(2, "new"), key(3, "new")];
+
+        let kept = replace_login(old.clone(), None, new.clone()).unwrap();
+        assert_eq!(kept.tokens.access_token.as_deref(), Some("new"));
+        assert_eq!(kept.tokens.certificate.as_deref(), Some("cert"));
+        let mut keys = kept.e2ee_keys;
+        keys.sort_by_key(|k| k.key_id);
+        assert_eq!(keys, [key(1, "old"), key(2, "new"), key(3, "new")]);
+
+        new.tokens.mid = Some("u9999".into());
+        let err = replace_login(old.clone(), None, new.clone()).unwrap_err();
+        assert!(err.contains("different LINE account"), "{err}");
+        // A login without its mid: the store knows whose it is.
+        old.tokens.mid = None;
+        assert!(replace_login(old, Some("u0123".into()), new).is_err());
     }
 
     #[test]

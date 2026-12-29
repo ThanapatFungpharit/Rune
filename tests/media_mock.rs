@@ -85,6 +85,8 @@ async fn plain_image_flow_v1_with_token_renewal() {
                 "CHROMEOS\t3.7.2\tChrome_OS"
             );
             assert!(req.headers.get("x-hmac").is_none(), "OBS requests are not signed");
+            let length = req.headers.get("content-length").expect("not sent chunked");
+            assert_eq!(length.to_str().unwrap(), req.body.len().to_string());
             up.lock()
                 .unwrap()
                 .push((tok.clone(), params(req), req.url.path().into(), req.body.len()));
@@ -111,8 +113,14 @@ async fn plain_image_flow_v1_with_token_renewal() {
         FakeSigner,
     )
     .unwrap();
+    let reports = Arc::new(Mutex::new(Vec::<(u64, u64)>::new()));
+    let r = reports.clone();
     let sent = client
-        .send_media("Cgroup", MediaUpload::image(png(2000, 1500), "photo.png"))
+        .send_media_with_progress(
+            "Cgroup",
+            MediaUpload::image(png(2000, 1500), "photo.png"),
+            move |sent, total| r.lock().unwrap().push((sent, total)),
+        )
         .await
         .unwrap();
     assert_eq!(sent.id, "777");
@@ -124,6 +132,16 @@ async fn plain_image_flow_v1_with_token_renewal() {
         json!({"ver": "2.0", "name": "photo.jpg", "type": "image"})
     );
     assert!(ups[1].3 > 0);
+    // Progress starts over with the retry, never passes the total and ends at it.
+    let reports = reports.lock().unwrap().clone();
+    let total = ups[1].3 as u64;
+    assert!(reports.iter().all(|(s, t)| s <= t && *t == total), "{reports:?}");
+    assert_eq!(
+        reports.iter().filter(|(s, _)| *s == total).count(),
+        2,
+        "{reports:?}"
+    );
+    assert_eq!(reports.last(), Some(&(total, total)));
 }
 
 #[tokio::test]

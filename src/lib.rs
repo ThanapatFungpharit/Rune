@@ -53,6 +53,7 @@ pub mod signer;
 pub mod store;
 pub mod timeline;
 pub mod transport;
+mod upload;
 
 pub use album::{AlbumEvent, AlbumMedia, AlbumPost, AlbumPostKind};
 pub use auth::{E2eeKey, LoginResult, QrLoginEvent, QrLoginOptions};

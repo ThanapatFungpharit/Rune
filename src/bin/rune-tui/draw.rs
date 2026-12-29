@@ -187,6 +187,8 @@ pub fn status_is_error(status: &str) -> bool {
         "cannot",
         "can't",
         "failed",
+        "not sent",
+        "not confirmed",
         "error",
         "no such",
     ]
@@ -648,8 +650,11 @@ impl App {
                     }
                 }
                 let draft = self.drafts.get(&c.mid).map(|d| d.input.as_str());
+                let unsent = self.unsent_preview(&c.mid);
+                let not_sent = unsent.is_some();
                 let flat: String = match draft {
                     _ if !members.is_empty() => format!("👥 {}", members.join(", ")),
+                    _ if not_sent => unsent.unwrap_or_default(),
                     Some(d) => format!("✎ {d}"),
                     None => c.preview.clone(),
                 }
@@ -663,6 +668,8 @@ impl App {
                     Style::new().fg(theme::t().warn)
                 } else if !members.is_empty() {
                     theme::muted()
+                } else if not_sent {
+                    Style::new().fg(theme::t().warn)
                 } else if draft.is_some() {
                     Style::new().fg(theme::t().draft).italic()
                 } else if unread {
@@ -1116,16 +1123,21 @@ impl App {
         if !msgs.is_empty() {
             rows.push(Row::Text(Line::raw("")));
         }
-        for (c, label) in &self.uploads {
-            if *c == chat {
-                rows.push(Row::Text(
-                    Line::from(vec![
-                        Span::styled(format!("⏫ uploading {label}…"), theme::muted().italic()),
-                        Span::raw(" "),
-                    ])
-                    .right_aligned(),
-                ));
-            }
+        let line_w = width.saturating_sub(1);
+        let messages = self.outbox.iter().filter(|o| o.chat == chat);
+        let uploads = self.uploads.iter().filter(|u| u.chat == chat);
+        for (line, failed) in messages
+            .map(|o| (o.line(line_w), o.failure().is_some()))
+            .chain(uploads.map(|u| (u.line(line_w), u.failed.is_some())))
+        {
+            let style = if failed {
+                Style::new().fg(theme::t().warn)
+            } else {
+                theme::muted()
+            };
+            rows.push(Row::Text(
+                Line::from(vec![Span::styled(line, style), Span::raw(" ")]).right_aligned(),
+            ));
         }
 
         // A short conversation sits at the bottom, next to the message line.

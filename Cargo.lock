@@ -3283,6 +3283,7 @@ dependencies = [
  "getrandom 0.4.4",
  "hkdf",
  "hmac",
+ "http-body",
  "image",
  "keyring",
  "libc",

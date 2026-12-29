@@ -15,6 +15,7 @@ pub struct Entry {
 }
 
 /// The file chosen for sending, with its options.
+#[derive(Clone)]
 pub struct Chosen {
     pub path: PathBuf,
     pub size: u64,
@@ -22,6 +23,68 @@ pub struct Chosen {
     /// Images: send the original pixels (metadata scrubbed) instead of LINE's ≤1280 px JPEG.
     pub original: bool,
     pub duration_ms: Option<u64>,
+}
+
+/// A file on its way to a chat.
+pub struct Upload {
+    pub id: u64,
+    pub chat: String,
+    pub name: String,
+    /// Kind, name and size, as the conversation shows it.
+    pub label: String,
+    /// Bytes sent and bytes in all; `None` while the file is read and encrypted.
+    pub progress: Option<(u64, u64)>,
+    /// To send it again with.
+    pub file: Chosen,
+    pub failed: Option<outbox::NotSent>,
+}
+
+impl Upload {
+    /// The upload's line in the conversation, at most `width` columns.
+    pub fn line(&self, width: usize) -> String {
+        const BAR: u64 = 12;
+        if self.failed.is_some() {
+            return ellipsize(&format!("⚠ not sent: {}", self.label), width);
+        }
+        let state = match self.progress {
+            None => "preparing…".to_owned(),
+            Some((sent, total)) if sent >= total => format!("{} finishing…", "█".repeat(BAR as usize)),
+            Some((sent, total)) => {
+                let full = (sent * BAR / total) as usize;
+                format!(
+                    "{}{} {:2}%",
+                    "█".repeat(full),
+                    "░".repeat(BAR as usize - full),
+                    percent(sent, total)
+                )
+            }
+        };
+        let room = width.saturating_sub(state.width() + 4);
+        format!("⏫ {} {state}", ellipsize(&self.label, room))
+    }
+}
+
+/// What the status line calls the profile cover being uploaded.
+pub const COVER: &str = "the new cover";
+
+pub fn uploading(what: &str) -> String {
+    format!("uploading {what}…")
+}
+
+fn percent(sent: u64, total: u64) -> u64 {
+    (sent * 100).checked_div(total).unwrap_or(100)
+}
+
+/// Pass progress on only when the percentage changes: a large file is sent in
+/// thousands of pieces, and each event may redraw the screen.
+pub fn per_percent(report: impl Fn(u64, u64) + Send + Sync + 'static) -> impl Fn(u64, u64) + Send + Sync {
+    let last = std::sync::atomic::AtomicU64::new(u64::MAX);
+    move |sent, total| {
+        let now = percent(sent, total);
+        if last.swap(now, std::sync::atomic::Ordering::Relaxed) != now {
+            report(sent, total);
+        }
+    }
 }
 
 pub struct Attach {
@@ -455,6 +518,14 @@ impl App {
         self.keep_attach(a);
     }
 
+    /// Keep the status line's "uploading …" in step, unless it says something else by now.
+    pub fn note_upload(&mut self, what: &str, sent: u64, total: u64) {
+        let start = uploading(what);
+        if self.status.starts_with(&start) {
+            self.status = format!("{start} {}% of {}", percent(sent, total), human_size(total));
+        }
+    }
+
     fn send_chosen(&mut self, a: Attach) {
         let Some(c) = a.chosen else { return };
         let Some(chat) = self.open.clone() else { return };
@@ -466,14 +537,39 @@ impl App {
             .unwrap_or("file")
             .to_owned();
         let label = format!("{} {name} ({})", kind_label(c.kind), human_size(c.size));
-        self.uploads.push((chat.clone(), label.clone()));
-        self.status = format!("uploading {name}…");
+        let id = self.next_send_id();
+        self.uploads.push(Upload {
+            id,
+            chat,
+            name,
+            label,
+            progress: None,
+            file: c,
+            failed: None,
+        });
+        self.start_upload(id);
+    }
+
+    /// Send the upload `id`, for the first time or again.
+    pub fn start_upload(&mut self, id: u64) {
+        let Some(u) = self.uploads.iter_mut().find(|u| u.id == id) else {
+            return;
+        };
+        (u.progress, u.failed) = (None, None);
+        let (c, chat, name) = (u.file.clone(), u.chat.clone(), u.name.clone());
+        self.status = uploading(&name);
         let (client, tx, me) = (self.client.clone(), self.tx.clone(), self.me.clone());
-        tokio::spawn(async move {
+        let ptx = tx.clone();
+        let progress = per_percent(move |sent, total| {
+            let _ = ptx.send(AppEvent::UploadProgress(id, sent, total));
+        });
+        let lost = AppEvent::UploadDone(id, Some(outbox::NotSent::unconfirmed(guard::LOST)));
+        guard::spawn(tx.clone(), lost, async move {
             let res = async {
-                let data = tokio::fs::read(&c.path)
-                    .await
-                    .map_err(|e| format!("cannot read {}: {e}", c.path.display()))?;
+                let data = tokio::fs::read(&c.path).await.map_err(|e| outbox::NotSent {
+                    why: format!("cannot read {}: {e}", c.path.display()),
+                    refused: true,
+                })?;
                 let up = match c.kind {
                     MediaKind::Image => MediaUpload {
                         original: c.original,
@@ -483,19 +579,22 @@ impl App {
                     MediaKind::Audio => MediaUpload::audio(data, name.clone(), c.duration_ms.unwrap_or(0)),
                     MediaKind::File => MediaUpload::file(data, name.clone()),
                 };
-                let m = client.send_media(&chat, up).await.map_err(|e| e.to_string())?;
-                Ok::<_, String>(client.decrypt_message(&m).await.unwrap_or(m))
+                let m = client
+                    .send_media_with_progress(&chat, up, progress)
+                    .await
+                    .map_err(|e| outbox::NotSent::from_error(&e))?;
+                Ok::<_, outbox::NotSent>(client.decrypt_message(&m).await.unwrap_or(m))
             }
             .await;
             match res {
                 Ok(m) => {
                     if let Some(mut ui) = to_ui(&m, None) {
                         ui.from = me;
-                        let _ = tx.send(AppEvent::Sent(chat.clone(), Box::new(ui), Some(Box::new(m))));
+                        let _ = tx.send(AppEvent::Sent(chat, Box::new(ui), Some(Box::new(m))));
                     }
-                    let _ = tx.send(AppEvent::UploadDone(chat, label, None));
+                    let _ = tx.send(AppEvent::UploadDone(id, None));
                 }
-                Err(e) => drop(tx.send(AppEvent::UploadDone(chat, label, Some(e)))),
+                Err(e) => drop(tx.send(AppEvent::UploadDone(id, Some(e)))),
             }
         });
     }
@@ -719,6 +818,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{app, screen};
 
     #[test]
     fn kinds_and_pasted_paths() {
@@ -740,6 +840,71 @@ mod tests {
         );
         assert_eq!(pasted_path("hello there"), None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn uploads_show_how_far_they_are() {
+        let mut a = app();
+        a.open_chat("Ua".into());
+        for id in [1, 2] {
+            a.uploads.push(Upload {
+                id,
+                chat: "Ua".into(),
+                name: "cat.png".into(),
+                label: "cat.png (2.0 MB)".into(),
+                progress: None,
+                file: Chosen {
+                    path: "/nonexistent/cat.png".into(),
+                    size: 2 << 20,
+                    kind: MediaKind::Image,
+                    original: false,
+                    duration_ms: None,
+                },
+                failed: None,
+            });
+        }
+        a.status = uploading("cat.png");
+        assert!(screen(&mut a).contains("cat.png (2.0 MB) preparing…"));
+        a.on_event(AppEvent::UploadProgress(2, 1 << 20, 2 << 20));
+        let shown = screen(&mut a);
+        assert!(shown.contains("██████░░░░░░ 50%"), "{shown}");
+        assert!(
+            shown.contains("preparing…"),
+            "the other one is untouched: {shown}"
+        );
+        assert_eq!(a.status, "uploading cat.png… 50% of 2.0 MB");
+        // Other news on the status line is left alone.
+        a.status = "renamed".into();
+        a.on_event(AppEvent::UploadProgress(2, 2 << 20, 2 << 20));
+        assert_eq!(a.status, "renamed");
+        assert!(screen(&mut a).contains("finishing…"));
+        a.on_event(AppEvent::UploadDone(2, None));
+        assert_eq!(a.uploads.iter().map(|u| u.id).collect::<Vec<_>>(), [1]);
+        // A failed one stays, to be sent again.
+        a.on_event(AppEvent::UploadDone(
+            1,
+            Some(outbox::NotSent::unconfirmed("offline")),
+        ));
+        assert!(screen(&mut a).contains("⚠ not sent: cat.png"));
+        a.send_again(1);
+        assert!(a.uploads[0].failed.is_none());
+        assert!(screen(&mut a).contains("preparing…"));
+        // A long name gives way to the bar.
+        let mut u = a.uploads.remove(0);
+        u.label = "a very long file name indeed.png (2.0 MB)".into();
+        u.progress = Some((1, 4));
+        let line = u.line(40);
+        assert!(line.width() <= 40 && line.ends_with("███░░░░░░░░░ 25%"), "{line}");
+    }
+
+    #[test]
+    fn progress_is_passed_on_once_per_percent() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let s = seen.clone();
+        let report = per_percent(move |sent, _| s.lock().unwrap().push(sent));
+        (1..=1000).for_each(|n| report(n, 1000));
+        assert_eq!(seen.lock().unwrap().len(), 101);
+        assert_eq!(seen.lock().unwrap().last(), Some(&1000));
     }
 
     #[test]
