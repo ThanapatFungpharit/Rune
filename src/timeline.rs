@@ -40,6 +40,7 @@ use serde_json::{Map, Value, json};
 use crate::client::Client;
 use crate::error::{ApiError, Error, Result, talk_code};
 use crate::models::{MidType, value_i64};
+use crate::upload::{Meter, ObsPost, ProgressFn};
 
 /// The timeline channel the extension issues its channel token for.
 pub const TIMELINE_CHANNEL_ID: &str = "1341209850";
@@ -242,6 +243,28 @@ impl Client {
     /// Replace your profile cover with a JPEG/PNG picture (metadata such as
     /// GPS is stripped first). Visible to everyone who can see your profile.
     pub async fn set_profile_cover(&self, image: &[u8], file_name: &str) -> Result<ObsObject> {
+        self.set_cover_reporting(image, file_name, None).await
+    }
+
+    /// [`set_profile_cover`](Self::set_profile_cover), calling
+    /// `progress(sent, total)` as bytes go out (see
+    /// [`send_media_with_progress`](Self::send_media_with_progress)).
+    pub async fn set_profile_cover_with_progress(
+        &self,
+        image: &[u8],
+        file_name: &str,
+        progress: impl Fn(u64, u64) + Send + Sync + 'static,
+    ) -> Result<ObsObject> {
+        self.set_cover_reporting(image, file_name, Some(Box::new(progress)))
+            .await
+    }
+
+    async fn set_cover_reporting(
+        &self,
+        image: &[u8],
+        file_name: &str,
+        progress: Option<ProgressFn>,
+    ) -> Result<ObsObject> {
         let me = self.my_mid().ok_or(Error::LoginRequired)?;
         let region = self.region().await?;
         let oid = format!("reqid-{}", crate::media::random_uuid());
@@ -255,8 +278,9 @@ impl Client {
             }
         };
         let params = B64.encode(json!({ "ver": "2.0", "name": file_name, "type": "image" }).to_string());
+        let meter = Meter::new(data.len(), progress);
         self.myhome_request(
-            Some((&data, params)),
+            Some(ObsPost::new(data.into(), params, meter)),
             &format!("{}/r/myhome/c/{oid}", self.t.config.obs),
             &[],
         )
@@ -320,7 +344,7 @@ impl Client {
     /// One OBS request authenticated with the channel token (renewed once on 401).
     pub(crate) async fn myhome_request(
         &self,
-        post: Option<(&[u8], String)>,
+        post: Option<ObsPost>,
         url: &str,
         extra: &[(&'static str, String)],
     ) -> Result<reqwest::Response> {
@@ -335,12 +359,12 @@ impl Client {
                 );
             }
             let req = match &post {
-                Some((body, params)) => {
+                Some(p) => {
                     h.insert(
                         "x-obs-params",
-                        HeaderValue::from_str(params).map_err(|e| Error::Protocol(e.to_string()))?,
+                        HeaderValue::from_str(&p.params).map_err(|e| Error::Protocol(e.to_string()))?,
                     );
-                    self.t.http.post(url).body(body.to_vec())
+                    self.t.http.post(url).body(p.body())
                 }
                 None => self.t.http.get(url),
             };
@@ -351,6 +375,9 @@ impl Client {
             if status == 401 && !renewed {
                 renewed = true;
                 continue;
+            }
+            if post.is_some() && resp.status().is_redirection() {
+                return Err(crate::upload::redirected(&short, status));
             }
             if status == 404 {
                 return Err(Error::MediaUnavailable(format!("{short} not found")));

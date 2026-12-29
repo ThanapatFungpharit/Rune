@@ -152,6 +152,11 @@ the ciphertext. `determineMediaMessageFlow` decides sealed (V2) vs plain (V1).
 `src/exif.rs` scrubs metadata losslessly from images sent as originals; a file it
 cannot parse (`scrub` → `None`) is re-encoded, never sent with its metadata.
 
+Uploads (`src/upload.rs`): `ObsPost` is a body of known length counted by a `Meter` as the connection takes
+it; `send_media_with_progress`/`set_profile_cover_with_progress` report `(sent, total)`, a retry with a new
+token takes its bytes back. A redirected upload is an error (the body cannot be replayed). In the TUI reports
+pass through `attach::per_percent` → `AppEvent::UploadProgress`/`CoverProgress`.
+
 **Timeline / albums (`src/timeline.rs`, `src/album.rs`).** `/api/timeline/`
 gateway calls and `/r/myhome/` OBS objects use a channel token (`issueChannelToken("1341209850")`) instead of the
 encrypted access token;
@@ -243,7 +248,7 @@ restarts its wait whenever `subscribe_tokens` fires.
 secret files), `sync` (start-up merge of `getMessageBoxes`, the operation stream), `events` (`AppEvent`s,
 retries, `App::saved`), `keys` (key/mouse/paste dispatch, held modifiers), `draw` (main views, status line),
 `chat_list` (rows, search, pins, invitations), `conversation` (the open chat: history, drafts, the selected
-message's actions), `sending` (`submit`, `/` commands, `send_outgoing`), `reading` (read receipts,
+message's actions), `sending` (`submit`, `/` commands), `outbox` (`send_outgoing`, unsent messages), `reading` (read receipts,
 `mark_seen`), `names` (`learn_names`/`learn_pictures`, `resolve_names`), `media` (thumbnails, viewer,
 downloads), `files` (saving, the view cache, openers), `messages` (`describe`, `to_ui`), `text` (wrapping,
 bubbles, SARA AM) and `notice` (also `maybe_notify`/`notify_later`). Each module's tests sit beside it, on
@@ -377,6 +382,19 @@ names `Ctrl-j` until Shift-Enter is known to work (`keymap::set_shift_enter`: ki
 Shift-Enter seen — remembered per `TERM_PROGRAM`/`TERM` as `cache.shift-enter.<term>`). Held-modifier
 hints need the kitty protocol too: without it (`keymap::lone_modifiers`) the help screen adds
 `plugin_ui::lone_modifiers_note`.
+
+**Outbox (`outbox.rs`).** Every non-file message goes through `App::send_outgoing`: one in flight per chat
+(`send_next`), each stored as `cache.outbox.<id>` until `AppEvent::SendDone` confirms it, so failures and
+quitting keep it. `NotSent::refused` is false when no answer came (LINE may have the message): never re-send
+automatically. Failed uploads stay in `App::uploads` (`Upload::failed`, memory only). Both are listed by the
+main menu's *Not sent* (`unsent_menu`) with send again / edit / discard.
+
+**Logging in again.** `Error::needs_login` (stream, chat list, token refresher) → `AppEvent::LoginExpired`:
+`App::login_expired` changes the retry status and adds *Log in again…* to the main menu (always in Accounts), and
+`ask_login_again` asks once per expiry, never over another screen or a line being typed. `Action::Relogin` quits
+with `RunExit::Relogin`, which restarts rune with `--internal-relogin SESSION`: `login::relogin` runs the QR login on
+the plain terminal with only the device certificate, `replace_login` refuses another account's mid (its store
+would be wiped) and keeps old Letter Sealing keys, and a failure opens the app on the old login.
 
 **Panics (`guard.rs`).** Only a UI-thread panic restores the terminal; one on any other thread is caught
 (tokio, the plugin sandbox), so the hook logs it and posts `AppEvent::Panicked`. A spawned task whose result

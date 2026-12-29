@@ -97,7 +97,8 @@
 //! use), `App::new` and `main`. `App`'s methods live by area in `impl App`
 //! blocks in sibling modules: `terminal` (run loop, terminal set-up),
 //! `login`, `sync` (start-up merge, event stream), `events` (`AppEvent`s),
-//! `keys`, `draw`, `chat_list`, `conversation`, `sending`, `reading`,
+//! `keys`, `draw`, `chat_list`, `conversation`, `sending`, `outbox`,
+//! `reading`,
 //! `names`, `media`, `files`, `messages`, `text` and `notice`.
 
 use std::collections::{HashMap, HashSet};
@@ -145,6 +146,7 @@ mod media;
 mod messages;
 mod names;
 mod notice;
+mod outbox;
 mod overlays;
 mod plugins;
 mod reading;
@@ -174,8 +176,8 @@ use input::{Edit, TextInput};
 use keys::{COMPOSER_PROMPT_W, composer_text_w, plugin_keys_answer, typed_char};
 use login::{
     Kept, LoginHome, RunExit, create_account, find_login, login, make_secret_files_private,
-    migrate_legacy_account, protection_notice, restart_for_add, restart_with_session, seal_plain_session,
-    show_missing_wasm, sqlite_companion,
+    migrate_legacy_account, protection_notice, relogin, restart_for_add, restart_for_relogin,
+    restart_with_session, seal_plain_session, show_missing_wasm, sqlite_companion,
 };
 use media::{
     Downloaded, MAX_PICTURE, MediaStart, PREVIEW_CACHE_BYTES, STICKER_CACHE_BYTES, THUMB_CACHE_BYTES,
@@ -443,6 +445,8 @@ enum AppEvent {
     /// Sent: chat, how to show it, the message to store.
     Sent(String, Box<UiMsg>, Option<Box<Message>>),
     Status(String),
+    /// LINE does not accept the login any more (why, for the log).
+    LoginExpired(String),
     /// A search in a chat finished (see `find`).
     Found(Box<find::Found>),
     /// A one-shot device-location lookup, identified so stale results are ignored.
@@ -466,12 +470,18 @@ enum AppEvent {
     StickerPic(String, Result<image::DynamicImage, String>),
     /// Preview of a local file in the attach dialog.
     FilePreview(String, Result<image::DynamicImage, String>),
-    /// An upload finished: chat, its label, error.
-    UploadDone(String, String, Option<String>),
+    /// How far an upload is: its id, bytes sent, bytes in all.
+    UploadProgress(u64, u64, u64),
+    /// An upload finished: its id, why it failed.
+    UploadDone(u64, Option<outbox::NotSent>),
+    /// LINE answered a message (or never will): its outbox id, why it was not sent.
+    SendDone(u64, Option<outbox::NotSent>),
     ServerSettings(Result<serde_json::Value, String>),
     ServerSettingSaved(&'static str, bool, Result<(), String>),
     MyProfile(Result<Profile, String>),
     ProfileChanged,
+    /// How far the new profile cover's upload is: bytes sent, bytes in all.
+    CoverProgress(u64, u64),
     /// The new profile cover was uploaded (or not).
     CoverSet(Result<(), String>),
     /// Re-check timed things (typing indicators).
@@ -544,8 +554,11 @@ struct App {
     read_marks: HashMap<String, HashMap<String, String>>,
     /// Per chat: who is typing, until when.
     typing: HashMap<String, (String, std::time::Instant)>,
-    /// Uploads in progress: chat, label.
-    uploads: Vec<(String, String)>,
+    uploads: Vec<attach::Upload>,
+    /// Messages on their way, and those that were not sent (see `outbox`).
+    outbox: Vec<outbox::Outgoing>,
+    /// The id of the last message or upload sent (`App::next_send_id`).
+    last_send: u64,
     /// The sticker and emoji pickers' pictures (see `STICKER_CACHE_BYTES`).
     sticker_pics: PicCache<Picture>,
     /// Owned LINE emoji packages, as last fetched (cached in the store).
@@ -622,6 +635,14 @@ struct App {
     session_path: Option<PathBuf>,
     next_session: Option<PathBuf>,
     add_account: bool,
+    /// LINE refused the login for good: only a new QR login helps.
+    login_expired: bool,
+    /// The question whether to log in again waits for a quiet moment.
+    ask_login: bool,
+    /// Why the login again before this start failed, for that question.
+    login_failure: Option<String>,
+    /// Quit to log in again by QR code.
+    relogin: bool,
     /// Selected message (index into the open chat's messages).
     sel: Option<usize>,
     /// Inline pictures, per message id (see `THUMB_CACHE_BYTES`).
@@ -815,6 +836,8 @@ impl App {
             read_marks: HashMap::new(),
             typing: HashMap::new(),
             uploads: Vec::new(),
+            outbox: Vec::new(),
+            last_send: 0,
             sticker_pics: PicCache::new(STICKER_CACHE_BYTES),
             emoji_packs: Vec::new(),
             file_previews: PicCache::new(PREVIEW_CACHE_BYTES),
@@ -859,6 +882,10 @@ impl App {
             session_path: None,
             next_session: None,
             add_account: false,
+            login_expired: false,
+            ask_login: false,
+            login_failure: None,
+            relogin: false,
             sel: None,
             thumbs: PicCache::new(THUMB_CACHE_BYTES),
             full: HashMap::new(),
@@ -893,6 +920,7 @@ impl App {
         app.receipts = Receipts::load(app.store.pending_receipts().unwrap_or_default());
         app.reload_pins();
         app.load_emoji_packages();
+        app.load_outbox();
         for (key, text) in app.store.values_with_prefix(DRAFT_KEY).unwrap_or_default() {
             let input = TextInput::from(text);
             let mid = key[DRAFT_KEY.len()..].to_owned();

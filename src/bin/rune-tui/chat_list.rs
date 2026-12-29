@@ -390,6 +390,7 @@ impl App {
         self.read_marks.remove(mid);
         self.typing.remove(mid);
         self.drafts.remove(mid);
+        self.forget_unsent_of(mid);
         self.saved(self.store.remove(&format!("{DRAFT_KEY}{mid}")));
         self.saved(self.store.delete_chat(mid));
         if self.open.as_deref() == Some(mid) {

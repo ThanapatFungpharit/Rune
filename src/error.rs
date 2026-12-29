@@ -223,6 +223,16 @@ impl Error {
             _ => None,
         }
     }
+
+    /// LINE does not accept this login any more (signed out, expired for
+    /// good): only a new login helps, not another try.
+    pub fn needs_login(&self) -> bool {
+        match self {
+            Error::LoginRequired | Error::Reauth(_) => true,
+            Error::Api(e) => e.is_auth(),
+            _ => false,
+        }
+    }
 }
 
 impl From<ApiError> for Error {
@@ -331,6 +341,22 @@ mod tests {
             )
             .is_auth()
         );
+    }
+
+    #[test]
+    fn only_a_dead_login_needs_a_new_one() {
+        let talk = |code: i64| {
+            Error::from(parse_error(
+                "/api/talk/thrift/Talk/TalkService/getProfile",
+                400,
+                json!({"code":10051,"data":{"code":code}}),
+            ))
+        };
+        assert!(talk(talk_code::NOT_AUTHORIZED_DEVICE).needs_login());
+        assert!(!talk(talk_code::E2EE_RETRY_ENCRYPT).needs_login());
+        assert!(Error::Reauth("refresh token rejected".into()).needs_login());
+        assert!(Error::LoginRequired.needs_login());
+        assert!(!Error::Timeout("offline".into()).needs_login());
     }
 
     #[test]

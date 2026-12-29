@@ -138,6 +138,8 @@ async fn run(
     }
     Ok(if app.add_account {
         RunExit::AddAccount
+    } else if let Some(path) = app.session_path.filter(|_| app.relogin) {
+        RunExit::Relogin(path)
     } else if let Some(path) = app.next_session {
         RunExit::Switch(path)
     } else {
@@ -356,7 +358,7 @@ pub(crate) async fn start() -> Result<(), Box<dyn std::error::Error>> {
     })
     .await
     .map_err(std::io::Error::other)??;
-    let (session, home, moved_into_store, file_protection) = match found {
+    let (mut session, home, moved_into_store, file_protection) = match found {
         Some(found) => (
             found.session,
             found.home,
@@ -375,6 +377,22 @@ pub(crate) async fn start() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     };
+    let mut login_failure = None;
+    if opts.relogin {
+        let owner = store.get("owner")?;
+        match relogin(session.clone(), owner).await {
+            Ok(new) => {
+                home.save(new.clone()).await?;
+                session = new;
+            }
+            // Back to the chats already here; the question comes again there.
+            Err(e) => {
+                tracing::warn!("logging in again failed: {e}");
+                start_notes.push(format!("could not log in again: {e}"));
+                login_failure = Some(e.to_string());
+            }
+        }
+    }
     // How the login is kept now, for the status line.
     let notice = match (&home, &store_protection) {
         (LoginHome::Store(_), Some(opened)) => (
@@ -400,7 +418,7 @@ pub(crate) async fn start() -> Result<(), Box<dyn std::error::Error>> {
     // would otherwise begin with a token LINE has already replaced.
     let (saver, save_home, save_tx) = (client.clone(), home.clone(), tx.clone());
     let mut token_rx = client.subscribe_tokens();
-    tokio::spawn(async move {
+    let token_saver = tokio::spawn(async move {
         while token_rx.changed().await.is_ok() {
             if let Err(e) = save_home.save(Session::from_client(&saver)).await {
                 let place = save_home.describe();
@@ -413,7 +431,14 @@ pub(crate) async fn start() -> Result<(), Box<dyn std::error::Error>> {
     });
     let me = match client.my_mid() {
         Some(m) => m,
-        None => client.profile().await?.mid,
+        None => match client.profile().await {
+            // Once only: a QR login that just failed ends the start instead.
+            Err(e) if e.needs_login() && !opts.relogin => {
+                token_saver.abort();
+                return restart_for_relogin(&opts, &session_path);
+            }
+            profile => profile?.mid,
+        },
     };
 
     if store.bind_account(&me)? {
@@ -448,7 +473,7 @@ pub(crate) async fn start() -> Result<(), Box<dyn std::error::Error>> {
     let (refresher, rtx) = (client.clone(), tx.clone());
     tokio::spawn(async move {
         if let Err(e) = refresher.run_token_refresher().await {
-            let _ = rtx.send(AppEvent::Status(format!("session expired — log in again ({e})")));
+            let _ = rtx.send(AppEvent::LoginExpired(e.to_string()));
         }
     });
     let terminal = ratatui::init();
@@ -499,6 +524,7 @@ pub(crate) async fn start() -> Result<(), Box<dyn std::error::Error>> {
     let mut app = App::new(client, me, tx, store.clone());
     app.accounts_dir = accounts_dir.clone();
     app.session_path = Some(session_path);
+    app.login_failure = login_failure;
     app.plugins = plugins::Plugins::new(store, plugin_dir, opts.no_plugins, keymap::CORE_COMMANDS);
     app.start_plugins();
     app.no_read_receipts_flag = !opts.read_receipts;
@@ -534,6 +560,12 @@ pub(crate) async fn start() -> Result<(), Box<dyn std::error::Error>> {
         RunExit::Quit => Ok(()),
         RunExit::Switch(path) => restart_with_session(&opts, &path),
         RunExit::AddAccount => restart_for_add(&opts),
+        RunExit::Relogin(path) => {
+            // Where the restart is a child process, this one lives on: it must
+            // not write the old login over the new one.
+            token_saver.abort();
+            restart_for_relogin(&opts, &path)
+        }
     }
 }
 

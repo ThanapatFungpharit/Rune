@@ -66,6 +66,7 @@ browser. Its output matches the reference implementation byte for byte (see
 | E2EE failures typed, never dropped; key status/rotation handling; restart                                                                                                                                                                   | ✅ mock-tested with real keys; `e2ee-status` live                                                                                                                                                                                     |
 | Sending sealed text/location, 1:1 and group (auto on code 82)                                                                                                                                                                               | ✅ 1:1 and group sent live (existing group key); creating a new group key mock-tested only                                                                                                                                            |
 | Media download: images, video, audio, files (plain, sealed, bot URLs)                                                                                                                                                                       | ✅ live, incl. official-app sealed media                                                                                                                                                                                              |
+| TUI outbox: messages sent in order per chat; unsent ones kept across restarts, to send again, edit or discard | 🧪 unit-tested; not run live |
 | Media upload (sealed V2 + plain V1), image previews/resizing                                                                                                                                                                                | ✅ sealed image sent live; video/audio/file and plain flow mock-tested                                                                                                                                                                |
 | Profile/group pictures, sticker images                                                                                                                                                                                                      | ✅ live                                                                                                                                                                                                                               |
 | Profile covers (`profile_cover`, `download_cover`; video covers reported); TUI profile pages show them                                                                                                                                      | ✅ live (own + friends'); groups have none                                                                                                                                                                                            |
@@ -195,7 +196,7 @@ updating or uninstalling:
 (`$XDG_DATA_HOME`, `$XDG_CONFIG_HOME` and `$XDG_CACHE_HOME` move them; the
 `rune` folder in the data directory is created owner-only at the first start.) The
 main menu (`Ctrl-x` › *Accounts*) lists saved accounts, switches between them,
-adds another through QR login, or removes an inactive account and its local
+adds another through QR login, logs in again, or removes an inactive account and its local
 store after confirmation. A legacy `session.json` and its default store are
 moved into the account directory on first use. A session path given on the
 command line overrides account selection (the store is that path with `.db`);
@@ -286,7 +287,12 @@ cargo run --release --features tui --bin rune-tui -- --help   # every option
 Unknown or misspelt options are refused rather than ignored (a mistyped
 `--no-read-receipts` must not quietly send read receipts). Only a missing
 session file starts a QR login; a damaged or unreadable one is reported and
-left alone, since it holds the device certificate and your keys. If saving a
+left alone, since it holds the device certificate and your keys. When LINE
+ends a login for good (signed out from the phone, a refused token renewal), rune asks
+whether to log in again; the main menu and *Accounts* offer it too
+(*Log in again…*). That shows a new QR code and keeps chats, drafts and
+settings; it only accepts the same LINE account, and cancelling it leaves the saved
+login as it was. If saving a
 renewed token fails, the status line says so. `--log PATH` appends
 diagnostics to a 0600 file: no tokens or message text, but chat and user
 ids (and request paths at `debug` level).
@@ -513,7 +519,15 @@ with a preview of pictures;
 choosing a file shows a send dialog that picks photo/video/audio/file from
 the extension (`f` sends it as a plain file instead, `o` sends photos in
 original quality with location and personal metadata removed). MP4/M4A
-lengths are read from the file; videos go without a preview frame. The
+lengths are read from the file; videos go without a preview frame. While a
+file uploads, the chat shows a progress bar for it and the status line the
+percentage (as for a new profile cover). A
+chat's messages go out one at a time, in the order you wrote them. One that
+could not be sent stays under the chat (`⚠ not sent`) and in the chat list, also
+after a restart: `Ctrl-x` › *Not sent* sends it again, puts its text back in
+the message line, or discards it. *Not confirmed* means that LINE did not answer
+and may have the message all the same, so rune never sends one again by itself;
+check the chat first. Failed files are listed there too, until you quit. The
 sticker picker shows stickers seen in your chats plus the packs this
 account owns; the arrow keys carry on into the next (or previous) pack
 past a pack's edge, in the LINE emoji picker too. Locations take a title, an address and coordinates (paste

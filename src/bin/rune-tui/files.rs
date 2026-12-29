@@ -452,8 +452,10 @@ impl App {
         self.reload_pins();
         self.chats.clear();
         self.more_chats = MoreChats::Ready(None);
-        // The store dropped the drafts with the chats.
+        // The store dropped the drafts and unsent messages with the chats.
         self.drafts.clear();
+        self.outbox.clear();
+        self.uploads.retain(|u| u.failed.is_none());
         self.input.clear();
         self.replying = None;
         self.open = None;
