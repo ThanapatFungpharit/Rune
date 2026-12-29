@@ -172,7 +172,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "send-audio" => rune::MediaUpload::audio(data, name, dur()?),
                 _ => rune::MediaUpload::file(data, name),
             };
-            let m = c.send_media(arg(1)?, up).await?;
+            let m = c
+                .send_media_with_progress(arg(1)?, up, |sent, total| {
+                    eprint!("\ruploading {:3}%", sent * 100 / total.max(1));
+                    if sent == total {
+                        eprintln!();
+                    }
+                })
+                .await?;
             println!(
                 "sent message {} ({})",
                 m.id,

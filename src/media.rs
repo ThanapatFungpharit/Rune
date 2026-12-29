@@ -35,6 +35,7 @@ use std::time::{Duration, Instant};
 use aes::Aes256;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
+use bytes::Bytes;
 use ctr::cipher::{KeyIvInit, StreamCipher};
 use hmac::{Hmac, KeyInit, Mac};
 use reqwest::header::{HeaderMap, HeaderValue};
@@ -45,6 +46,7 @@ use crate::client::Client;
 use crate::error::{Error, Result};
 use crate::models::{Message, OutgoingMessage, content_type, value_i64};
 use crate::transport::APPLICATION_HEADER;
+use crate::upload::{Meter, ObsPost, ProgressFn};
 
 /// Object storage host (`getServerBaseUrl("obs")`).
 pub const OBS_HOST: &str = "https://obs.line-apps.com";
@@ -584,7 +586,7 @@ impl Client {
     /// One OBS request with the extension's auth; renews the token once on 401/403.
     pub(crate) async fn obs_request(
         &self,
-        post: Option<(&[u8], String)>,
+        post: Option<ObsPost>,
         url: &str,
         extra: &[(&'static str, String)],
     ) -> Result<reqwest::Response> {
@@ -598,9 +600,9 @@ impl Client {
                 );
             }
             let req = match &post {
-                Some((body, params)) => {
-                    h.insert("x-obs-params", HeaderValue::from_str(params).expect("base64"));
-                    self.t.http.post(url).body(body.to_vec())
+                Some(p) => {
+                    h.insert("x-obs-params", HeaderValue::from_str(&p.params).expect("base64"));
+                    self.t.http.post(url).body(p.body())
                 }
                 None => self.t.http.get(url),
             };
@@ -610,6 +612,9 @@ impl Client {
             if matches!(status, 401 | 403) && refused.is_none() {
                 refused = Some(used);
                 continue;
+            }
+            if post.is_some() && resp.status().is_redirection() {
+                return Err(crate::upload::redirected(url, status));
             }
             if status >= 400 {
                 let body = resp.text().await.unwrap_or_default();
@@ -852,9 +857,18 @@ impl Client {
     }
 
     /// Upload one object; returns the `x-obs-oid` response header if present.
-    async fn obs_upload(&self, sid: &str, oid: &str, data: &[u8], params: String) -> Result<Option<String>> {
+    async fn obs_upload(
+        &self,
+        sid: &str,
+        oid: &str,
+        data: Bytes,
+        params: String,
+        meter: &Arc<Meter>,
+    ) -> Result<Option<String>> {
         let url = format!("{}/r/talk/{sid}/{oid}", self.t.config.obs);
-        let resp = self.obs_request(Some((data, params)), &url, &[]).await?;
+        let resp = self
+            .obs_request(Some(ObsPost::new(data, params, meter.clone())), &url, &[])
+            .await?;
         Ok(resp
             .headers()
             .get("x-obs-oid")
@@ -866,6 +880,31 @@ impl Client {
     /// when LINE asks for it and Letter Sealing keys are loaded, else the
     /// plain (V1) flow. Returns the sent message.
     pub async fn send_media(&self, to: &str, upload: MediaUpload) -> Result<Message> {
+        self.send_media_reporting(to, upload, None).await
+    }
+
+    /// [`send_media`](Self::send_media), calling `progress(sent, total)` as
+    /// bytes go out. `total` covers everything uploaded (the encrypted file
+    /// and its preview) and stays the same; `sent` can step back when a
+    /// refused token makes an upload start over. Nothing is reported while
+    /// the file is prepared, and at `sent == total` LINE has yet to answer.
+    /// Called from the upload itself, so it must not block.
+    pub async fn send_media_with_progress(
+        &self,
+        to: &str,
+        upload: MediaUpload,
+        progress: impl Fn(u64, u64) + Send + Sync + 'static,
+    ) -> Result<Message> {
+        self.send_media_reporting(to, upload, Some(Box::new(progress)))
+            .await
+    }
+
+    async fn send_media_reporting(
+        &self,
+        to: &str,
+        upload: MediaUpload,
+        progress: Option<ProgressFn>,
+    ) -> Result<Message> {
         let mut up = upload;
         if up.data.len() > MAX_FILE {
             return Err(Error::Protocol("file exceeds LINE's 1 GiB limit".into()));
@@ -908,9 +947,10 @@ impl Client {
                 .send_media_v1(
                     msg,
                     up.kind,
-                    &data,
+                    data.into(),
                     &name,
                     image.is_some_and(|p| p.content_info.is_some()),
+                    progress,
                 )
                 .await;
         }
@@ -930,6 +970,9 @@ impl Client {
         })
         .await
         .map_err(|e| Error::Protocol(format!("media encryption task failed: {e}")))?;
+        let (blob, hashes, pblob) = (Bytes::from(blob), hashes.map(Bytes::from), pblob.map(Bytes::from));
+        let total = blob.len() + hashes.as_ref().map_or(0, Bytes::len) + pblob.as_ref().map_or(0, Bytes::len);
+        let meter = Meter::new(total, progress);
         let sid = up.kind.sealed_sid();
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -938,8 +981,9 @@ impl Client {
             .obs_upload(
                 sid,
                 &format!("reqid-{}", random_uuid()),
-                &blob,
+                blob,
                 obs_params(&stamp.to_string(), "file", None),
+                &meter,
             )
             .await?
             .ok_or_else(|| Error::Protocol("OBS upload returned no x-obs-oid".into()))?;
@@ -949,8 +993,9 @@ impl Client {
                 self.obs_upload(
                     sid,
                     &format!("{oid}__ud-preview"),
-                    pblob,
+                    pblob.clone(),
                     obs_params("preview.jpg", "file", None),
+                    &meter,
                 )
                 .await?;
             }
@@ -961,8 +1006,9 @@ impl Client {
                 self.obs_upload(
                     sid,
                     &format!("{oid}__ud-hash"),
-                    h,
+                    h.clone(),
                     obs_params("chunk-hash", "file", None),
+                    &meter,
                 )
                 .await?;
             }
@@ -988,9 +1034,10 @@ impl Client {
         &self,
         msg: OutgoingMessage,
         kind: MediaKind,
-        data: &[u8],
+        data: Bytes,
         name: &str,
         original: bool,
+        progress: Option<ProgressFn>,
     ) -> Result<Message> {
         let sent: Message = serde_json::from_value(
             self.call(
@@ -1009,11 +1056,13 @@ impl Client {
             _ => name.to_owned(),
         };
         let cat = (kind == MediaKind::Image && original).then_some("original");
+        let meter = Meter::new(data.len(), progress);
         self.obs_upload(
             "m",
             &sent.id,
             data,
             obs_params(&upload_name, kind.obs_type(), cat),
+            &meter,
         )
         .await?;
         Ok(sent)

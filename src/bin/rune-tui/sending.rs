@@ -1,6 +1,6 @@
 //! Sending: the message line's `submit` (text, replies and the `/` commands
-//! that act on the open chat; `keymap::COMMANDS` lists them) and
-//! `send_outgoing`, which shows a message once LINE accepted it.
+//! that act on the open chat; `keymap::COMMANDS` lists them). What it sends
+//! goes through the outbox (`outbox`).
 
 use crate::*;
 
@@ -33,6 +33,35 @@ fn fill_from_outgoing(m: &mut Message, out: &OutgoingMessage, me: &str) {
     }
 }
 
+/// LINE's copy `m` of the message `out` we sent, to show and to store.
+/// `label` stands in where there is nothing else to show.
+pub async fn sent_message(
+    client: &Client,
+    m: Message,
+    out: &OutgoingMessage,
+    label: String,
+    me: String,
+) -> (UiMsg, Message) {
+    let mut m = client.decrypt_message(&m).await.unwrap_or(m);
+    fill_from_outgoing(&mut m, out, &me);
+    let mut ui = to_ui(&m, None).unwrap_or_else(|| UiMsg {
+        id: m.id.clone(),
+        from: me.clone(),
+        time: m.created_time.unwrap_or_else(now_ms),
+        text: label,
+        raw: None,
+        reply_to: None,
+        forwarded: false,
+        reactions: Vec::new(),
+        unsent: false,
+        delivered: 0,
+        written: true,
+        plain: false,
+    });
+    ui.from = me;
+    (ui, m)
+}
+
 /// Whether `word` looks like a `/command` (`/` and a name), not text such as a path.
 fn is_command_word(word: &str) -> bool {
     word.strip_prefix('/').is_some_and(|name| {
@@ -44,41 +73,6 @@ fn is_command_word(word: &str) -> bool {
 }
 
 impl App {
-    /// Send any message, showing it once LINE accepted it.
-    pub fn send_outgoing(&mut self, chat: String, out: OutgoingMessage, label: String) {
-        self.status = "sending…".into();
-        // What we send shows at the bottom: go there, as if scrolled back down.
-        if self.open.as_deref() == Some(chat.as_str()) {
-            self.scroll = 0;
-        }
-        let (client, tx, me) = (self.client.clone(), self.tx.clone(), self.me.clone());
-        tokio::spawn(async move {
-            match client.send_message(&out).await {
-                Ok(m) => {
-                    let mut m = client.decrypt_message(&m).await.unwrap_or(m);
-                    fill_from_outgoing(&mut m, &out, &me);
-                    let mut ui = to_ui(&m, None).unwrap_or_else(|| UiMsg {
-                        id: m.id.clone(),
-                        from: me.clone(),
-                        time: m.created_time.unwrap_or_else(now_ms),
-                        text: label,
-                        raw: None,
-                        reply_to: None,
-                        forwarded: false,
-                        reactions: Vec::new(),
-                        unsent: false,
-                        delivered: 0,
-                        written: true,
-                        plain: false,
-                    });
-                    ui.from = me;
-                    let _ = tx.send(AppEvent::Sent(chat, Box::new(ui), Some(Box::new(m))));
-                }
-                Err(e) => drop(tx.send(AppEvent::Status(format!("send failed: {e}")))),
-            }
-        });
-    }
-
     pub fn submit(&mut self) {
         let text = self.input.take();
         let text = text.trim().to_owned();

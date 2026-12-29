@@ -26,6 +26,11 @@ impl App {
 
     /// A load succeeded: its retry schedule (only its own) is dropped.
     pub fn loaded(&mut self, job: &Job) {
+        if *job == Job::Stream {
+            // LINE answers this login (again).
+            self.login_expired = false;
+            self.ask_login = false;
+        }
         if self.retry.succeeded(job) && *job == Job::Stream {
             self.status = "reconnected".into();
         }
@@ -72,7 +77,44 @@ impl App {
             self.decrypting.remove(chat);
         }
         let wait = self.retry.failed(job, Instant::now());
-        self.status = format!("{msg} — retrying in {}s", wait.as_secs().max(1));
+        self.status = if self.login_expired {
+            self.login_expired_status()
+        } else {
+            format!("{msg} — retrying in {}s", wait.as_secs().max(1))
+        };
+    }
+
+    fn login_expired_status(&self) -> String {
+        format!("LINE ended this login — {}", keymap::via_menu("Log in again"))
+    }
+
+    /// LINE refused the login itself: say so and offer a new QR login, once
+    /// per expiry (retries keep running, in case LINE takes it back).
+    fn on_login_expired(&mut self, why: &str) {
+        tracing::warn!("LINE does not accept this login any more: {why}");
+        if !self.login_expired {
+            self.login_expired = true;
+            self.ask_login = true;
+        }
+        self.status = self.login_expired_status();
+    }
+
+    /// Ask the waiting "log in again?" once nothing else is open and nothing
+    /// is being typed: the letters would answer it.
+    fn ask_login_again(&mut self) {
+        let typing = match self.focus {
+            Focus::Input => !self.input.as_str().is_empty(),
+            _ => self.searching,
+        };
+        if self.ask_login
+            && !typing
+            && !self.quit
+            && self.modal.is_none()
+            && self.profile.is_empty()
+            && self.viewer.is_none()
+        {
+            self.run_action(Action::ConfirmRelogin);
+        }
     }
 
     /// Start the queued loads that are due. Per-item loads (avatars,
@@ -194,6 +236,7 @@ impl App {
             }
             self.modal = Some(*parent);
         }
+        self.ask_login_again();
     }
 
     pub fn handle_event(&mut self, ev: AppEvent) {
@@ -336,6 +379,7 @@ impl App {
                 self.status = "sent".into();
             }
             AppEvent::Status(s) => self.status = s,
+            AppEvent::LoginExpired(why) => self.on_login_expired(&why),
             AppEvent::Found(found) => self.on_found(*found),
             AppEvent::CurrentLocation(request, result) => self.on_current_location(request, result),
             AppEvent::Geocoded(request, address) => self.on_geocoded(request, address),
@@ -488,14 +532,24 @@ impl App {
                 };
                 self.file_previews.insert(path, slot);
             }
-            AppEvent::UploadDone(chat, label, err) => {
-                if let Some(i) = self.uploads.iter().position(|u| u.0 == chat && u.1 == label) {
-                    self.uploads.remove(i);
-                }
-                if let Some(e) = err {
-                    self.status = format!("upload failed: {e}");
+            AppEvent::UploadProgress(id, sent, total) => {
+                if let Some(u) = self.uploads.iter_mut().find(|u| u.id == id) {
+                    u.progress = Some((sent, total));
+                    let what = u.name.clone();
+                    self.note_upload(&what, sent, total);
                 }
             }
+            AppEvent::CoverProgress(sent, total) => self.note_upload(attach::COVER, sent, total),
+            AppEvent::SendDone(id, failed) => self.on_send_done(id, failed),
+            AppEvent::UploadDone(id, failed) => match failed {
+                None => self.uploads.retain(|u| u.id != id),
+                Some(f) => {
+                    if let Some(u) = self.uploads.iter_mut().find(|u| u.id == id) {
+                        self.status = outbox::not_sent_status(&f);
+                        u.failed = Some(f);
+                    }
+                }
+            },
             AppEvent::ServerSettings(res) => {
                 self.server_settings = Some(match res {
                     Ok(v) => {
@@ -623,6 +677,75 @@ impl App {
 mod tests {
     use super::*;
     use crate::test_support::*;
+
+    fn asks_to_log_in(a: &App) -> bool {
+        matches!(&a.modal, Some(Modal::Confirm(c)) if c.action == Action::Relogin && !c.yes)
+    }
+
+    #[test]
+    fn an_ended_login_offers_a_new_one_once() {
+        let mut a = app();
+        a.login_failure = Some("timed out".into());
+        a.on_event(AppEvent::LoginExpired("kicked".into()));
+        assert!(asks_to_log_in(&a));
+        let shown = screen(&mut a);
+        assert!(
+            shown.contains("LINE ended this login") && shown.contains("timed out"),
+            "{shown}"
+        );
+        key(&mut a, KeyCode::Char('n'));
+        assert!(a.modal.is_none() && !a.quit);
+
+        // The stream's retries fail the same way: said, not asked again.
+        a.on_event(AppEvent::LoginExpired("kicked".into()));
+        a.on_event(AppEvent::Failed(Job::Stream, "event stream stopped".into()));
+        assert!(a.modal.is_none());
+        assert!(a.status.contains("Log in again"), "{}", a.status);
+
+        // Still there in the main menu.
+        ctrl_x(&mut a);
+        choose(&mut a, "Log in again");
+        assert!(asks_to_log_in(&a));
+        key(&mut a, KeyCode::Char('y'));
+        assert!(a.relogin && a.quit);
+    }
+
+    #[test]
+    fn the_login_question_waits_for_typing_and_open_screens() {
+        let mut a = app();
+        a.open = Some("Ua".into());
+        a.focus = Focus::Input;
+        type_text(&mut a, "ma");
+        a.on_event(AppEvent::LoginExpired("kicked".into()));
+        type_text(&mut a, "y");
+        assert_eq!(a.input.as_str(), "may");
+        assert!(a.modal.is_none() && !a.quit);
+        a.input = TextInput::default();
+        a.main_menu();
+        a.on_event(AppEvent::Tick);
+        assert!(matches!(a.modal, Some(Modal::Menu(_))));
+        a.modal = None;
+        a.on_event(AppEvent::Tick);
+        assert!(asks_to_log_in(&a));
+    }
+
+    #[test]
+    fn a_login_line_answers_again_is_not_expired() {
+        let mut a = app();
+        a.on_event(AppEvent::LoginExpired("kicked".into()));
+        key(&mut a, KeyCode::Esc);
+        a.on_event(AppEvent::Control(
+            "start".into(),
+            serde_json::json!({ "nextRevision": 1 }),
+        ));
+        assert!(!a.login_expired);
+        ctrl_x(&mut a);
+        assert!(
+            matches!(&a.modal, Some(Modal::Menu(m)) if !m.items.iter().any(|(l, _)| l.contains("Log in again")))
+        );
+        a.on_event(AppEvent::LoginExpired("kicked".into()));
+        assert!(a.login_expired && a.ask_login);
+    }
 
     #[test]
     fn failed_history_stays_stale_and_is_queued() {

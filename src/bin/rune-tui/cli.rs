@@ -61,6 +61,8 @@ pub struct Options {
     pub no_plugins: bool,
     pub default_keys: bool,
     pub add_account: bool,
+    /// Replace the saved login by a new QR login first.
+    pub relogin: bool,
 }
 
 impl Default for Options {
@@ -78,6 +80,7 @@ impl Default for Options {
             no_plugins: false,
             default_keys: false,
             add_account: false,
+            relogin: false,
         }
     }
 }
@@ -159,6 +162,10 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
             "--internal-add-account" => {
                 flag(&inline)?;
                 o.add_account = true;
+            }
+            "--internal-relogin" => {
+                flag(&inline)?;
+                o.relogin = true;
             }
             _ => return Err(format!("unknown option {name} (see --help)")),
         }
@@ -381,6 +388,7 @@ mod tests {
         assert!(run(&["--no-plugins"]).unwrap().no_plugins);
         assert!(run(&["--default-keys"]).unwrap().default_keys);
         assert!(run(&["--internal-add-account"]).unwrap().add_account);
+        assert!(run(&["--internal-relogin", "me.json"]).unwrap().relogin);
         assert!(!o.read_receipts && !o.graphics && !o.mouse);
         assert_eq!(o.cells, CellMode::Sextant);
         assert_eq!(o.db, Some(PathBuf::from("/tmp/x.db")));
